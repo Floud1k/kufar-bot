@@ -1,0 +1,346 @@
+import asyncio
+import logging
+from collections import defaultdict
+from contextlib import suppress
+from io import BytesIO
+
+import aiohttp
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import Command, CommandObject
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from . import catalog, config, views
+from .db import DB
+from .deals import Deal, Query, Watch, classify, evaluate, parse_watch
+from .kufar import ITEM_RE, Ad, Kufar, KufarError
+from .pricing import find_market
+from .legit import MAX_PHOTOS, LegitChecker, LegitError
+
+log = logging.getLogger("bot")
+FIRST_BATCH = 5  # сколько лучших находок прислать сразу после /add
+
+
+class Access(BaseMiddleware):
+    def __init__(self, allowed: frozenset[int]):
+        self.allowed = allowed
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if user and user.id in self.allowed:
+            return await handler(event, data)
+        text = f"Нет доступа. Твой ID: {user.id if user else '?'}\nВпиши его в ALLOWED_USERS в .env и перезапусти бота."
+        await event.answer(text)
+
+
+class App:
+    def __init__(self, cfg: config.Config, bot: Bot, db: DB, kufar: Kufar, legit: LegitChecker | None):
+        self.cfg, self.bot, self.db, self.kufar, self.legit = cfg, bot, db, kufar, legit
+        self.photos: dict[int, list[str]] = defaultdict(list)
+        self.captions: dict[int, str] = {}
+        self.prompts: dict[int, asyncio.Task] = {}
+        self.busy: set[int] = set()
+        self.router = Router()
+        self._routes()
+
+    # --- поиск ---
+
+    def deals_for(self, watch: Watch, ads: list[Ad]) -> list[Deal]:
+        deals, comps = [], {}
+        for ad in {a.id: a for a in ads}.values():
+            if self.db.was_sent(watch.chat_id, ad) or not (found := classify(ad)):
+                continue
+            if found not in comps:
+                comps[found] = self.db.comps(*found)
+            if deal := evaluate(watch, ad, comps[found]):
+                deals.append(deal)
+        return deals
+
+    async def fetch(self, query: str, pages: int = 1) -> list[Ad]:
+        ads = await self.kufar.search(query, pages=pages)
+        for ad in ads:
+            self.db.save_ad(ad)
+        return ads
+
+    async def send_deal(self, chat_id: int, deal: Deal) -> None:
+        buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
+        if self.legit:
+            buttons.append(InlineKeyboardButton(text="🔍 Легит-чек", callback_data=f"legit:{deal.ad.id}"))
+        kb = InlineKeyboardMarkup(inline_keyboard=[buttons])
+        text = views.deal_text(deal)
+        if self.db.was_sent(chat_id, deal.ad):  # успел отправить параллельный поиск
+            return
+        self.db.mark_sent(chat_id, deal.ad)
+        for _ in range(3):
+            try:
+                if deal.ad.images:
+                    try:
+                        await self.bot.send_photo(chat_id, deal.ad.images[0], caption=text[:1024], reply_markup=kb)
+                    except TelegramBadRequest:  # Telegram не смог скачать фото
+                        await self.bot.send_message(chat_id, text, reply_markup=kb)
+                else:
+                    await self.bot.send_message(chat_id, text, reply_markup=kb)
+                return
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+
+    async def start_watch(self, watch: Watch) -> int:
+        """Собирает рыночные цены и шлёт лучшее из того, что уже висит."""
+        brand = catalog.brand_of(watch.search)
+        ads = await self.fetch(watch.search, pages=3)
+        kind = catalog.type_of(watch.search)
+        # Для точного сравнения нужны ещё вещи того же бренда и типа
+        for extra in (f"{brand} {kind}" if kind else None, brand):
+            if extra and catalog.norm(extra) != watch.search:
+                await self.fetch(extra, pages=3)
+        deals = self.deals_for(watch, ads)
+        deals.sort(key=lambda d: (d.too_cheap, -(d.percent or 0), d.ad.price))
+        for deal in deals[:FIRST_BATCH]:
+            await self.send_deal(watch.chat_id, deal)
+        for deal in deals[FIRST_BATCH:]:
+            self.db.mark_sent(watch.chat_id, deal.ad)
+        return len(deals)
+
+    async def poll_once(self) -> None:
+        groups: dict[str, list[Watch]] = defaultdict(list)
+        for w in self.db.watches():
+            if w.chat_id in self.cfg.allowed_users:
+                groups[w.search].append(w)
+        for query, watches in groups.items():
+            try:
+                ads = await self.fetch(query)
+            except KufarError as e:
+                log.warning("%s: %s", query, e)
+                continue
+            for w in watches:
+                for deal in self.deals_for(w, ads):
+                    try:
+                        await self.send_deal(w.chat_id, deal)
+                    except TelegramForbiddenError:
+                        log.warning("чат %s заблокировал бота", w.chat_id)
+                        break
+
+    async def poll_forever(self) -> None:
+        while True:
+            try:
+                await self.poll_once()
+                self.db.cleanup()
+            except Exception:
+                log.exception("ошибка в цикле поиска")
+            await asyncio.sleep(self.cfg.poll_interval)
+
+    # --- легит-чек ---
+
+    async def run_check(self, m: Message, user_id: int, load) -> None:
+        """load() возвращает (фото, описание)."""
+        if not self.legit:
+            await m.answer("Легит-чек выключен: в .env нет ANTHROPIC_API_KEY")
+            return
+        if user_id in self.busy:
+            await m.answer("Предыдущая проверка ещё идёт")
+            return
+        if self.db.checks_today(user_id) >= self.cfg.legit_daily_limit:
+            await m.answer(f"Лимит {self.cfg.legit_daily_limit} проверок в сутки исчерпан")
+            return
+        self.busy.add(user_id)
+        status = await m.answer("Смотрю фото, это займёт до пары минут…")
+        try:
+            photos, details = await load()
+            if not photos:
+                raise LegitError("Фото не загрузились. Пришли их мне сюда картинками")
+            self.db.add_check(user_id)
+            text = views.verdict_text(await self.legit.check(photos, details))
+        except (LegitError, KufarError) as e:
+            text = f"Не получилось: {e}"
+        except Exception:
+            log.exception("ошибка легит-чека")
+            text = "Не получилось проверить, подробности в логе бота"
+        finally:
+            self.busy.discard(user_id)
+        await status.edit_text(text)
+
+    async def load_ad(self, ad_id: int) -> tuple[list[bytes], str]:
+        ad = self.db.ad(ad_id)
+        try:
+            page = await self.kufar.item(ad_id)  # там полное описание и все фото
+        except KufarError:
+            page = None
+        if page and page.images:
+            if ad:
+                page.subject, page.price = page.subject or ad.subject, page.price or ad.price
+                page.condition, page.body = ad.condition, page.body or ad.body
+            ad = page
+        if not ad:
+            raise LegitError("Не смог открыть объявление. Пришли фото вещи картинками")
+        results = await asyncio.gather(*(self.kufar.image(u) for u in ad.images[:MAX_PHOTOS]), return_exceptions=True)
+        details = f"Название: {ad.subject}\nЦена: {views.money(ad.price) if ad.price else 'не указана'}\n"
+        if ad.condition:
+            details += f"Состояние: {ad.condition}\n"
+        found = classify(ad)
+        market = find_market(ad, *found, self.db.comps(*found)) if found else None
+        if market:
+            details += f"Обычно за похожие ({market.label}) просят: {views.money(market.price)}\n"
+        return [r for r in results if isinstance(r, bytes)], details + f"Описание: {ad.body[:3000]}"
+
+    async def load_uploaded(self, file_ids: list[str], caption: str) -> tuple[list[bytes], str]:
+        photos = []
+        for fid in file_ids:
+            buf = BytesIO()
+            await self.bot.download(fid, destination=buf)
+            photos.append(buf.getvalue())
+        return photos, caption
+
+    async def prompt_photos(self, m: Message) -> None:
+        await asyncio.sleep(1.5)  # ждём, пока придёт весь альбом
+        n = len(self.photos[m.chat.id])
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=f"🔍 Проверить ({n})", callback_data="photos:go"),
+            InlineKeyboardButton(text="Сбросить", callback_data="photos:reset")]])
+        await m.answer(f"Фото: {n} из {MAX_PHOTOS}. Можешь докинуть ещё или проверяй.", reply_markup=kb)
+
+    # --- команды ---
+
+    def _routes(self) -> None:
+        r = self.router
+
+        @r.message(Command("start", "help"))
+        async def help_(m: Message):
+            await m.answer(views.HELP)
+
+        @r.message(Command("brands"))
+        async def brands(m: Message):
+            await m.answer("Знаю бренды:\n" + ", ".join(catalog.BRANDS) + "\n\nДобавить свой: файл bot/catalog.py")
+
+        @r.message(Command("add"))
+        async def add(m: Message, command: CommandObject):
+            try:
+                query, max_price, discount, min_price = parse_watch(command.args or "")
+            except ValueError as e:
+                await m.answer(str(e))
+                return
+            if not catalog.brand_of(Query.parse(query).text):
+                await m.answer("Не вижу в запросе знакомого бренда. Список: /brands")
+                return
+            watch = self.db.add_watch(m.chat.id, query, max_price, discount, min_price)
+            await m.answer(f"Слежу: {views.escape(views.watch_text(watch))}\nСобираю цены и смотрю, что уже висит…")
+            try:
+                n = await self.start_watch(watch)
+            except KufarError as e:
+                await m.answer(f"{e}. Отслеживание сохранено, продолжу сам.")
+                return
+            if n > FIRST_BATCH:
+                await m.answer(f"Подходит {n}, прислал {FIRST_BATCH} лучших. Дальше буду слать только новые.")
+            elif n == 0:
+                await m.answer("Сейчас ничего подходящего. Напишу, как только появится.")
+
+        @r.message(Command("all"))
+        async def add_all(m: Message, command: CommandObject):
+            digits = (command.args or "50").strip(" -%")
+            if not digits.isdigit() or not 5 <= int(digits) <= 95:
+                await m.answer("Напиши скидку от 5 до 95, например /all 50")
+                return
+            watches = [self.db.add_watch(m.chat.id, b, None, int(digits)) for b in catalog.BRANDS]
+            await m.answer(f"Слежу за {len(watches)} брендами, скидка от {digits}%. "
+                           "Несколько минут собираю цены, потом пришлю самое выгодное.")
+            await self.start_all(m, watches)
+
+        @r.message(Command("list"))
+        async def list_(m: Message):
+            ws = self.db.watches(m.chat.id)
+            if not ws:
+                await m.answer("Пока ничего не отслеживаю. Пример: /add nike кроссовки до 150")
+                return
+            rows = [[InlineKeyboardButton(text="❌ " + views.watch_text(w)[:55], callback_data=f"del:{w.id}")]
+                    for w in ws[:90]]
+            await m.answer("Отслеживаю. Нажми, чтобы удалить:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+        @r.message(Command("clear"))
+        async def clear(m: Message):
+            await m.answer(f"Удалено: {self.db.clear(m.chat.id)}")
+
+        @r.callback_query(F.data.startswith("del:"))
+        async def delete(c: CallbackQuery):
+            ok = self.db.del_watch(c.message.chat.id, int(c.data.split(":")[1]))
+            await c.answer("Удалено" if ok else "Уже удалено")
+            rows = [row for row in c.message.reply_markup.inline_keyboard if row[0].callback_data != c.data]
+            with suppress(TelegramBadRequest):
+                await c.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+        @r.callback_query(F.data.startswith("legit:"))
+        async def legit(c: CallbackQuery):
+            await c.answer()
+            ad_id = int(c.data.split(":")[1])
+            await self.run_check(c.message, c.from_user.id, lambda: self.load_ad(ad_id))
+
+        @r.message(F.photo)
+        async def photo(m: Message):
+            chat = m.chat.id
+            if len(self.photos[chat]) < MAX_PHOTOS:
+                self.photos[chat].append(m.photo[-1].file_id)
+            if m.caption:
+                self.captions[chat] = m.caption
+            if old := self.prompts.get(chat):
+                old.cancel()
+            self.prompts[chat] = asyncio.create_task(self.prompt_photos(m))
+
+        @r.callback_query(F.data.startswith("photos:"))
+        async def photos(c: CallbackQuery):
+            chat = c.message.chat.id
+            if c.data == "photos:go" and c.from_user.id in self.busy:
+                await c.answer("Предыдущая проверка ещё идёт")
+                return
+            ids, caption = self.photos.pop(chat, []), self.captions.pop(chat, "")
+            await c.answer()
+            if c.data == "photos:reset" or not ids:
+                await c.message.answer("Пусто. Пришли фото вещи.")
+                return
+            await self.run_check(c.message, c.from_user.id, lambda: self.load_uploaded(ids, caption))
+
+        @r.message(F.text.regexp(ITEM_RE, mode="search").as_("match"))
+        async def link(m: Message, match):
+            ad_id = int(match.group(1))
+            await self.run_check(m, m.from_user.id, lambda: self.load_ad(ad_id))
+
+        @r.message()
+        async def other(m: Message):
+            await m.answer("Не понял. Список команд: /help")
+
+    async def start_all(self, m: Message, watches: list[Watch]) -> None:
+        best: list[Deal] = []
+        failed = 0
+        for w in watches:
+            try:
+                deals = self.deals_for(w, await self.fetch(w.query, pages=3))
+            except KufarError:
+                failed += 1
+                continue
+            best += deals
+        best.sort(key=lambda d: (d.too_cheap, -(d.percent or 0)))
+        for d in best[:10]:
+            await self.send_deal(m.chat.id, d)
+        for d in best[10:]:
+            self.db.mark_sent(m.chat.id, d.ad)
+        text = f"Готово. Нашёл {len(best)}, прислал лучшие {min(10, len(best))}. Дальше только новые."
+        await m.answer(text + (f"\nКуфар не ответил по {failed} брендам, доберу позже." if failed else ""))
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = config.load()
+    bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode="HTML"))
+    async with aiohttp.ClientSession(trust_env=True) as http:
+        app = App(cfg, bot, DB(cfg.db_path), Kufar(http), LegitChecker() if cfg.legit_enabled else None)
+        dp = Dispatcher()
+        dp.message.outer_middleware(Access(cfg.allowed_users))
+        dp.callback_query.outer_middleware(Access(cfg.allowed_users))
+        dp.include_router(app.router)
+        poller = asyncio.create_task(app.poll_forever())
+        try:
+            await dp.start_polling(bot)
+        finally:
+            poller.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

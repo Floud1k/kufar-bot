@@ -1,0 +1,89 @@
+import json
+import sqlite3
+import time
+from dataclasses import asdict
+
+from .deals import Watch, classify, is_shop
+from .kufar import Ad
+from .pricing import Comp
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS watches(
+  id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, query TEXT NOT NULL,
+  max_price INTEGER, discount INTEGER, min_price INTEGER, UNIQUE(chat_id, query));
+CREATE TABLE IF NOT EXISTS ads(
+  id INTEGER PRIMARY KEY, brand TEXT, kind TEXT, price INTEGER NOT NULL,
+  data TEXT NOT NULL, seen_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS ads_market ON ads(brand, kind);
+CREATE TABLE IF NOT EXISTS sent(
+  chat_id INTEGER, ad_id INTEGER, price INTEGER, PRIMARY KEY(chat_id, ad_id));
+CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
+"""
+MARKET_DAYS = 60
+
+
+class DB:
+    def __init__(self, path: str):
+        self.c = sqlite3.connect(path, isolation_level=None)
+        self.c.execute("PRAGMA journal_mode=WAL")
+        self.c.executescript(SCHEMA)
+        if "min_price" not in [r[1] for r in self.c.execute("PRAGMA table_info(watches)")]:
+            self.c.execute("ALTER TABLE watches ADD COLUMN min_price INTEGER")  # база от старой версии
+
+    def add_watch(self, chat_id: int, query: str, max_price: int | None, discount: int | None,
+                  min_price: int | None = None) -> Watch:
+        row = self.c.execute(
+            "INSERT INTO watches(chat_id,query,max_price,discount,min_price) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(chat_id,query) DO UPDATE SET max_price=excluded.max_price, discount=excluded.discount, "
+            "min_price=excluded.min_price "
+            "RETURNING id", (chat_id, query.lower(), max_price, discount, min_price)).fetchall()[0]
+        return Watch(row[0], chat_id, query.lower(), max_price, discount, min_price)
+
+    def watches(self, chat_id: int | None = None) -> list[Watch]:
+        sql = "SELECT id,chat_id,query,max_price,discount,min_price FROM watches"
+        args = ()
+        if chat_id is not None:
+            sql, args = sql + " WHERE chat_id=?", (chat_id,)
+        return [Watch(*r) for r in self.c.execute(sql + " ORDER BY id", args)]
+
+    def del_watch(self, chat_id: int, watch_id: int) -> bool:
+        return self.c.execute("DELETE FROM watches WHERE id=? AND chat_id=?", (watch_id, chat_id)).rowcount > 0
+
+    def clear(self, chat_id: int) -> int:
+        return self.c.execute("DELETE FROM watches WHERE chat_id=?", (chat_id,)).rowcount
+
+    def save_ad(self, ad: Ad) -> None:
+        brand, kind = classify(ad) or (None, None)
+        self.c.execute(
+            "INSERT INTO ads VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "brand=excluded.brand,kind=excluded.kind,price=excluded.price,data=excluded.data,seen_at=excluded.seen_at",
+            (ad.id, brand, kind, ad.price, json.dumps(asdict(ad), ensure_ascii=False), int(time.time())))
+
+    def ad(self, ad_id: int) -> Ad | None:
+        row = self.c.execute("SELECT data FROM ads WHERE id=?", (ad_id,)).fetchone()
+        return Ad(**json.loads(row[0])) if row else None
+
+    def comps(self, brand: str, kind: str) -> list[Comp]:
+        since = int(time.time()) - MARKET_DAYS * 86400
+        rows = self.c.execute("SELECT id, data FROM ads WHERE brand=? AND kind=? AND price>0 AND seen_at>?",
+                              (brand, kind, since)).fetchall()
+        return [Comp(i, d["subject"], d["condition"], d["price"]) for i, d in ((i, json.loads(x)) for i, x in rows)
+                if not is_shop(Ad(**d))]  # в магазинах цены другие, сравнение они портят
+
+    def was_sent(self, chat_id: int, ad: Ad) -> bool:
+        """Повторно шлём, только если цена упала ещё хотя бы на 10%."""
+        row = self.c.execute("SELECT price FROM sent WHERE chat_id=? AND ad_id=?", (chat_id, ad.id)).fetchone()
+        return bool(row) and ad.price > row[0] * 0.9
+
+    def mark_sent(self, chat_id: int, ad: Ad) -> None:
+        self.c.execute("INSERT OR REPLACE INTO sent VALUES(?,?,?)", (chat_id, ad.id, ad.price))
+
+    def checks_today(self, user_id: int) -> int:
+        return self.c.execute("SELECT COUNT(*) FROM checks WHERE user_id=? AND at>?",
+                              (user_id, int(time.time()) - 86400)).fetchone()[0]
+
+    def add_check(self, user_id: int) -> None:
+        self.c.execute("INSERT INTO checks VALUES(?,?)", (user_id, int(time.time())))
+
+    def cleanup(self) -> None:
+        self.c.execute("DELETE FROM ads WHERE seen_at<?", (int(time.time()) - MARKET_DAYS * 86400,))

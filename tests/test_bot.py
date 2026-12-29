@@ -1,0 +1,487 @@
+import asyncio
+import json
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import pytest
+from aiohttp import web, ClientSession
+
+from bot import catalog, kufar, views
+from bot.config import Config
+from bot.db import DB
+from bot.deals import Query, Watch, classify, evaluate, parse_watch
+from bot.kufar import Ad, Kufar, parse_ad, parse_item_page
+from bot.legit import LegitChecker, LegitError, Verdict
+from bot.main import App
+from bot.pricing import Comp, estimate_haggle, estimate_resale, find_market, model_words
+
+JPG = b"\xff\xd8\xff" + b"0" * 50
+
+
+def comps(*prices, subject="Худи Stone Island", condition=""):
+    return [Comp(1000 + i, subject, condition, p) for i, p in enumerate(prices)]
+
+
+def ad(id=1, subject="Худи Stone Island", price=10000, body="", **k):
+    return Ad(id=id, subject=subject, body=body, price=price, url=f"https://www.kufar.by/item/{id}", **k)
+
+
+@pytest.mark.parametrize("text,want", [
+    ("stone island худи до 200 -40%", ("stone island худи", 20000, 40)),
+    ("nike до 150р", ("nike", 15000, None)),
+    ("nike 30%", ("nike", None, 30)),
+    ("carhartt", ("carhartt", None, 40)),
+    ("nike air max 90 до 100 byn", ("nike air max 90", 10000, None)),
+])
+def test_parse_watch(text, want):
+    assert parse_watch(text) == (*want, None)
+
+
+def test_parse_watch_empty():
+    with pytest.raises(ValueError):
+        parse_watch("до 100")
+
+
+@pytest.mark.parametrize("subject,body,want", [
+    ("Худи Stone Island", "", ("Stone Island", "худи")),
+    ("Кроссовки найк", "", ("Nike", "кроссовки")),
+    ("Nike Air Jordan 1 кроссовки", "", ("Jordan", "кроссовки")),
+    ("Джинсовая куртка Levi's", "", ("Levi's", "куртка")),
+    ("Футболка Polo Ralph Lauren", "", ("Ralph Lauren", "футболка")),
+    ("Худи Nike", "оригинал, не паль", ("Nike", "худи")),
+    ("Худи Nike", "не реплика, есть чек", ("Nike", "худи")),
+    ("Худи Nike", "качественная реплика", None),
+    ("Худи Nike", "Люкс копия 1:1", None),
+    ("Худи Nike", "не оригинал", None),
+    ("Чехол Nike для iphone", "", None),
+    ("Детская куртка Nike", "", None),
+    ("Худи черное", "nike adidas puma", None),
+    ("Худи черное", "фирма Nike", ("Nike", "худи")),
+    ("Обогреватель дизельный", "", None),
+])
+def test_classify(subject, body, want):
+    assert classify(ad(subject=subject, body=body)) == want
+
+
+def test_evaluate():
+    market = comps(*[20000] * 10)
+    w = Watch(1, 1, "stone island худи", None, 40)
+    d = evaluate(w, ad(price=10000), market)
+    assert d.percent == 50 and not d.too_cheap
+    assert evaluate(w, ad(price=4000), market).too_cheap
+    assert evaluate(w, ad(price=15000), market) is None
+    assert evaluate(w, ad(price=0), market) is None
+    assert evaluate(w, ad(price=10000), market[:3]) is None          # мало данных
+    assert evaluate(w, ad(subject="Кепка Stone Island"), market) is None
+    assert evaluate(w, ad(subject="Худи Nike"), market) is None
+    cap = Watch(1, 1, "stone island", 12000, None)
+    assert evaluate(cap, ad(price=10000), []) and evaluate(cap, ad(price=13000), []) is None
+    model = Watch(1, 1, "nike air max", 20000, None)
+    assert evaluate(model, ad(subject="Кроссовки Nike Air Max 90"), [])
+    assert evaluate(model, ad(subject="Кроссовки Nike Dunk"), []) is None
+
+
+RAW = {"ad_id": 1102362104, "subject": "Худи Nike", "body_short": "ок", "price_byn": "25000",
+       "ad_link": "https://www.kufar.by/item/1102362104", "category": "8000",
+       "ad_parameters": [{"p": "region", "vl": "Минск"}, {"p": "condition", "vl": "Б/у"}, {"p": "x", "vl": ["a", 1]}],
+       "images": [{"media_storage": "rms", "path": "adim1/a.jpg"}, {"id": "1234", "yams_storage": True}]}
+
+
+def test_parse_ad():
+    a = parse_ad(RAW)
+    assert (a.price, a.place, a.condition, a.body) == (25000, "Минск", "Б/у", "ок")
+    assert a.images == ["https://rms.kufar.by/v1/gallery/adim1/a.jpg",
+                        "https://yams.kufar.by/api/v1/kufar-ads/images/12/1234.jpg?rule=gallery"]
+
+
+def test_parse_item_page():
+    data = {"props": {"initialState": {"adView": {"data": {
+        "subject": "Худи", "description": "текст", "price_byn": "5000",
+        "images": {"gallery": ["https://rms.kufar.by/v1/gallery/a.jpg"]}}}}}}
+    a = parse_item_page(7, f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>')
+    assert (a.body, a.price, len(a.images)) == ("текст", 5000, 1)
+    assert parse_item_page(7, "<html>") is None
+
+
+@pytest.mark.parametrize("url,want", [
+    ("https://www.kufar.by/item/1102362104", "1102362104"),
+    ("глянь https://www.kufar.by/item/1102362104?rank=1", "1102362104"),
+    ("https://www.kufar.by/vi/minsk/hudi/1102362104", "1102362104"),
+])
+def test_item_link(url, want):
+    assert kufar.ITEM_RE.search(url).group(1) == want
+
+
+async def test_search_paging_and_retry(monkeypatch):
+    calls = []
+
+    async def handler(req):
+        calls.append(dict(req.query))
+        if len(calls) == 1:
+            return web.Response(status=429, headers={"Retry-After": "1"})
+        pages = [] if "cursor" in req.query else [{"label": "next", "token": "T"}]
+        return web.json_response({"ads": [RAW], "pagination": {"pages": pages}})
+
+    app = web.Application()
+    app.router.add_get("/s", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(kufar, "SEARCH_URL", f"http://127.0.0.1:{port}/s")
+    async with ClientSession() as s:
+        ads = await Kufar(s, min_gap=0).search("nike", pages=3, max_price=10000)
+    await runner.cleanup()
+    assert len(ads) == 2 and len(calls) == 3
+    assert calls[1]["prc"] == "r:0,10000" and calls[2]["cursor"] == "T"
+
+
+VERDICT = Verdict(verdict="suspicious", confidence="low", item="Худи <b>", good_signs=["швы"],
+                  bad_signs=["шрифт"], photos_to_request=["бирка"], summary="так себе")
+
+
+def fake_claude(**k):
+    r = NS(**{"stop_reason": "end_turn", "parsed_output": VERDICT, **k})
+    return NS(beta=NS(messages=NS(parse=AsyncMock(return_value=r))))
+
+
+async def test_legit():
+    c = fake_claude()
+    assert await LegitChecker(c).check([JPG, b"junk"], "x") is VERDICT
+    content = c.beta.messages.parse.call_args.kwargs["messages"][0]["content"]
+    assert [b["type"] for b in content] == ["image", "text"]
+    with pytest.raises(LegitError):
+        await LegitChecker(c).check([b"junk"], "x")
+    with pytest.raises(LegitError):
+        await LegitChecker(fake_claude(stop_reason="refusal", parsed_output=None)).check([JPG], "x")
+    assert "&lt;b&gt;" in views.verdict_text(VERDICT)
+
+
+async def test_request_shape_real_sdk():
+    """Настоящий SDK собирает запрос: ловим ошибки в именах параметров и схеме."""
+    import anthropic
+    import httpx2
+    seen = {}
+
+    def reply(req):
+        seen["body"], seen["beta"] = json.loads(req.content), req.headers.get("anthropic-beta")
+        return httpx2.Response(200, json={
+            "id": "m", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "stop_reason": "end_turn",
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+            "content": [{"type": "text", "text": VERDICT.model_dump_json()}]})
+
+    client = anthropic.AsyncAnthropic(
+        api_key="x", http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(reply)))
+    assert await LegitChecker(client).check([JPG], "x") == VERDICT
+    b = seen["body"]
+    assert b["fallbacks"] == "default" and "server-side-fallback" in seen["beta"]
+    assert b["output_config"]["effort"] == "medium" and b["output_config"]["format"]["type"] == "json_schema"
+
+
+def make_app(tmp_path, ads):
+    bot = NS(send_photo=AsyncMock(), send_message=AsyncMock())
+    client = NS(search=AsyncMock(return_value=ads), item=AsyncMock(return_value=None), image=AsyncMock(return_value=JPG))
+    cfg = Config("t", frozenset({5}), True, 60, 1, "")
+    return App(cfg, bot, DB(str(tmp_path / "t.db")), client, LegitChecker(fake_claude())), bot, client
+
+
+async def test_poll_sends_once_then_on_price_drop(tmp_path):
+    ads = [ad(id=i, price=20000) for i in range(1, 12)] + [ad(id=99, price=9000)]
+    app, bot, client = make_app(tmp_path, ads)
+    app.db.add_watch(5, "stone island", None, 40)
+    app.db.add_watch(6, "stone island", None, 40)  # нет доступа
+    await app.poll_once()
+    await app.poll_once()
+    assert bot.send_message.await_count == 1 and bot.send_message.call_args.args[0] == 5
+    client.search.return_value = [ad(id=99, price=7000)]
+    await app.poll_once()
+    assert bot.send_message.await_count == 2
+
+
+async def test_check_limit(tmp_path):
+    app, _, _ = make_app(tmp_path, [])
+    app.db.save_ad(ad(id=9, images=["https://x/1.jpg"]))
+    status = NS(edit_text=AsyncMock())
+    m = NS(answer=AsyncMock(return_value=status))
+    await app.run_check(m, 5, lambda: app.load_ad(9))
+    assert "Есть сомнения" in status.edit_text.call_args.args[0]
+    await app.run_check(m, 5, lambda: app.load_ad(9))
+    assert "Лимит" in m.answer.call_args.args[0]
+
+
+def test_every_brand_finds_itself():
+    for b in catalog.BRANDS:
+        assert catalog.brand_of(b.lower()) == b, b
+
+
+@pytest.mark.parametrize("subject,want", [
+    ("Nike Air Max 90", ("Nike", "кроссовки")),
+    ("Генератор Diesel 5 кВт", None),
+    ("Stone Island компас", None),
+])
+def test_only_clothes(subject, want):
+    assert classify(ad(subject=subject)) == want
+
+
+async def test_commands_through_dispatcher(tmp_path):
+    """Прогоняем команды через настоящий диспетчер aiogram, Telegram подменён."""
+    from datetime import datetime
+
+    from aiogram import Bot, Dispatcher
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.types import CallbackQuery, Chat, Message, PhotoSize, Update, User
+    from bot.main import Access
+
+    sent = []
+    bot = Bot("1:a", default=DefaultBotProperties(parse_mode="HTML"))
+
+    def msg(text=None, **k):
+        return Message(message_id=1, date=datetime.now(), chat=Chat(id=5, type="private"),
+                       from_user=k.pop("user", User(id=5, is_bot=False, first_name="x")), text=text, **k)
+
+    async def call(bot_, method, timeout=None):
+        sent.append(method)
+        return True if "Answer" in type(method).__name__ else msg("ok").as_(bot)
+
+    bot.session = AsyncMock(side_effect=call)
+    ads = [ad(id=i, price=20000) for i in range(1, 12)] + [ad(id=1102362104, price=9000, images=["https://x/1.jpg"])]
+    app, _, _ = make_app(tmp_path, ads)
+    app.bot = bot
+    app.load_uploaded = AsyncMock(return_value=([JPG], ""))
+    app.cfg = Config("t", frozenset({5}), True, 60, 99, "")
+    dp = Dispatcher()
+    dp.message.outer_middleware(Access(app.cfg.allowed_users))
+    dp.callback_query.outer_middleware(Access(app.cfg.allowed_users))
+    dp.include_router(app.router)
+
+    async def feed(**k):
+        sent.clear()
+        await dp.feed_update(bot, Update(update_id=1, **k))
+        return " | ".join(str(getattr(m, "text", None) or getattr(m, "caption", None) or "") for m in sent)
+
+    assert "/add" in await feed(message=msg("/start"))
+    assert "Нет доступа. Твой ID: 7" in await feed(message=msg("/start", user=User(id=7, is_bot=False, first_name="y")))
+    assert "55% дешевле" in await feed(message=msg("/add stone island -40%"))
+    assert "бренда" in await feed(message=msg("/add штаны до 10"))
+    assert "Есть сомнения" in await feed(message=msg("глянь https://www.kufar.by/item/1102362104"))
+    assert "Не понял" in await feed(message=msg("привет"))
+
+    def press(data):
+        return CallbackQuery(id="1", from_user=User(id=5, is_bot=False, first_name="x"), chat_instance="1",
+                             data=data, message=msg("x"))
+
+    assert "Есть сомнения" in await feed(callback_query=press("legit:1102362104"))
+    for i in range(3):
+        await feed(message=msg(photo=[PhotoSize(file_id=str(i), file_unique_id=str(i), width=1, height=1)]))
+    await asyncio.sleep(1.7)
+    assert [m.text for m in sent] == ["Фото: 3 из 10. Можешь докинуть ещё или проверяй."]
+    assert "Есть сомнения" in await feed(callback_query=press("photos:go"))
+    assert "Готово" in await feed(message=msg("/all 50"))
+    assert "Отслеживаю" in await feed(message=msg("/list"))
+    assert "Удалено" in await feed(message=msg("/clear"))
+
+
+async def test_setup_wizard(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from bot import setup
+    example = Path(".env.example").read_text(encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    Path(".env.example").write_text(example, encoding="utf-8")
+
+    async def tg(http, token, method, **p):
+        if method == "getMe":
+            return {"ok": token == "1:good", "result": {"username": "b"}}
+        return {"ok": True, "result": [
+            {"update_id": 1, "message": {"from": {"id": 7, "first_name": "Чужой"}}},
+            {"update_id": 2, "message": {"from": {"id": 5, "first_name": "Я"}}}]}
+
+    monkeypatch.setattr(setup, "tg", tg)
+    answers = iter(["мусор", "1:bad", "1:good", "н", "д", "sk-x"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    await setup.main()
+    env = setup.read_env(Path(".env").read_text(encoding="utf-8"))
+    assert (env["BOT_TOKEN"], env["ALLOWED_USERS"], env["ANTHROPIC_API_KEY"]) == ("1:good", "5", "sk-x")
+    assert env["POLL_INTERVAL"] == "60"
+    await setup.main()  # второй запуск ничего не спрашивает
+
+
+def test_parse_exact_args():
+    q, hi, disc, lo = parse_watch("Nike «Air Max 90» -красные размер 42,5 от 50 до 200 -30%")
+    assert (hi, disc, lo) == (20000, 30, 5000)
+    p = Query.parse(q)
+    assert (p.text, p.phrases, p.minus, p.sizes) == ("nike air max 90", ("air max 90",), ("красные",), {"42.5"})
+    for bad in ("nike размер бла", "nike от 300 до 200", "-красный"):
+        with pytest.raises(ValueError):
+            parse_watch(bad)
+
+
+@pytest.mark.parametrize("query,subject,body,size,ok", [
+    ("nike dunk", "Кроссовки Nike Dunk Low", "", "", True),
+    ("nike dunk", "Кроссовки Nike Air Max", "", "", False),
+    ("nike air max 90", "Кроссовки найк аир макс 90", "", "", True),
+    ("nike air max 90", "Кроссовки Nike Air Max 95", "винтаж 1990", "", False),
+    ("nike ветровка", "Пуховик Nike", "", "", False),
+    ("nike ветровка", "Ветровка Nike", "", "", True),
+    ("nike куртка", "Ветровка Nike", "", "", True),
+    ("nike худи", "Толстовка Nike", "", "", True),
+    ("nike кепка", "Шапка Nike", "", "", False),
+    ('nike "tech fleece"', "Худи Nike Tech-Fleece", "", "", True),
+    ('nike "tech fleece"', "Худи Nike", "похоже на tech fleece", "", False),
+    ("nike худи -красный", "Худи Nike", "цвет красное", "", False),
+    ("nike худи -красный", "Худи Nike", "черное", "", True),
+    ("nike худи -jordan", "Худи Nike", "", "", True),
+    ("nike худи размер:l", "Худи Nike", "", "50 (L)", True),
+    ("nike худи размер:л", "Худи Nike", "", "50 (L)", True),
+    ("nike худи размер:l", "Худи Nike", "", "52 (XL)", False),
+    ("nike худи размер:xxl", "Худи Nike 2XL", "", "", True),
+    ("nike худи размер:s", "Худи Nike с капюшоном", "", "", False),
+    ("nike худи размер:m", "Худи Nike", "Размер: М, оригинал", "", True),
+    ("nike худи размер:48", "Худи Nike", "", "46-48", True),
+])
+def test_exact_match(query, subject, body, size, ok):
+    w = Watch(1, 1, query, 99900, None)
+    assert bool(evaluate(w, ad(subject=subject, body=body, size=size), [])) is ok
+
+
+def test_min_price_and_old_db(tmp_path):
+    import sqlite3
+    p = str(tmp_path / "old.db")
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE watches(id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, query TEXT NOT NULL,"
+              " max_price INTEGER, discount INTEGER, UNIQUE(chat_id, query))")
+    c.execute("INSERT INTO watches VALUES(1,5,'nike',10000,NULL)")
+    c.commit(); c.close()
+    db = DB(p)
+    assert db.watches(5) == [Watch(1, 5, "nike", 10000, None, None)]
+    w = db.add_watch(5, "nike", 10000, None, 5000)
+    assert db.watches(5) == [w]
+    assert evaluate(w, ad(subject="Худи Nike", price=4000), []) is None
+    assert evaluate(w, ad(subject="Худи Nike", price=6000), [])
+
+
+@pytest.mark.parametrize("subject,brand,want", [
+    ("Кроссовки Nike Air Max 90 размер 42", "Nike", {"air max", "90"}),
+    ("Кроссовки найк аир макс 90", "Nike", {"air max", "90"}),
+    ("Jordan 4 retro", "Jordan", {"4", "retro"}),
+    ("Худи Nike black XL original", "Nike", set()),
+    ("Ветровка Nike", "Nike", {"ветровк"}),
+])
+def test_model_words(subject, brand, want):
+    assert model_words(subject, brand) == want
+
+
+def test_market_prefers_same_model_and_condition():
+    am = "Кроссовки Nike Air Max 90"
+    pool = (comps(*[10000] * 6, subject=am, condition="Б/у") + comps(*[30000] * 6, subject=am, condition="Новое")
+            + comps(*[5000] * 40, subject="Кроссовки Nike"))
+    a = ad(subject="Nike Air Max 90 кроссовки", condition="Б/у")
+    m = find_market(a, "Nike", "кроссовки", pool)
+    assert (m.price, m.count) == (10000, 6) and "air max" in m.label and "б/у" in m.label
+    # модели мало: берём весь тип
+    m = find_market(ad(subject="Кроссовки Nike Vomero"), "Nike", "кроссовки", pool)
+    assert m.label == "Nike, кроссовки"
+    # явная паль по 10 BYN не тянет цену вниз
+    m = find_market(ad(), "Stone Island", "худи", comps(*[1000] * 4, *[20000] * 10))
+    assert (m.price, m.count) == (20000, 10)
+    assert find_market(ad(), "Stone Island", "худи", comps(20000, 20000)) is None
+
+
+def test_haggle_and_resale():
+    m = find_market(ad(), "Stone Island", "худи", comps(*[15000] * 5, *[20000] * 10))
+    r = estimate_resale(m)
+    assert (r.quick, r.normal) == (13500, 18000)
+    assert estimate_haggle(ad(price=15000), m).expected == 13500
+    assert estimate_haggle(ad(price=15000, body="Без торга"), m).percent == 0
+    assert estimate_haggle(ad(price=15000, body="торг неуместен"), m).percent == 0
+    assert estimate_haggle(ad(price=15000, body="Срочно, торг"), m).percent == 20
+    assert estimate_haggle(ad(price=8000), m).percent == 5
+    assert estimate_haggle(ad(price=15000, listed_at="2020-01-01T10:00:00Z"), m).percent == 20
+    h = estimate_haggle(ad(price=30000, body="торг, срочно", listed_at="2020-01-01T10:00:00Z"), m)
+    assert h.percent == 25 and h.offer < h.expected < 30000
+
+
+def test_deal_card():
+    w = Watch(1, 1, "stone island", 99900, None)
+    pool = comps(*[15000] * 5, *[20000] * 10)
+    t = views.deal_text(evaluate(w, ad(price=10000), pool))
+    print(t)
+    assert "50% дешевле" in t and "Предложи" in t and "Навар 40–85 BYN" in t
+    assert "не заработать" in views.deal_text(evaluate(w, ad(price=30000), pool))
+    assert "мало" in views.deal_text(evaluate(w, ad(price=30000), []))
+
+
+@pytest.mark.parametrize("body,shop", [
+    ("Все размеры в наличии", True), ("Размеры 36-45, пишите", True), ("Привезём под заказ", True),
+    ("Наш магазин находится в центре", True), ("Шоурум на Немиге", True),
+    ("Купил в магазине Nike, есть чек", False), ("размер 46-48", False), ("Заказывал в интернет-магазине", False),
+    ("Не подошёл размер, продаю", False), ("В наличии", False),
+])
+def test_shop_text(body, shop):
+    w = Watch(1, 1, "stone island", 99900, None)
+    assert (evaluate(w, ad(body=body), []) is None) is shop
+
+
+def test_shops_skipped_and_not_in_prices(tmp_path):
+    assert evaluate(Watch(1, 1, "stone island", 99900, None), ad(company=True), []) is None
+    db = DB(str(tmp_path / "s.db"))
+    db.save_ad(ad(id=1)); db.save_ad(ad(id=2, company=True)); db.save_ad(ad(id=3, body="под заказ"))
+    assert [c.id for c in db.comps("Stone Island", "худи")] == [1]
+    assert classify(ad(subject="Форсы Nike")) == ("Nike", "кроссовки")
+
+
+def test_update_from_downloads(tmp_path):
+    import zipfile
+
+    from bot import update
+    root, dl = tmp_path / "app", tmp_path / "dl"
+    (root / ".venv").mkdir(parents=True); dl.mkdir()
+    for name, text in {".env": "TOKEN", "kufar.db": "DB", "VERSION": "7", "requirements.txt": "a", ".venv/ok": "ok"}.items():
+        (root / name).write_text(text)
+
+    def pack(name, version, **extra):
+        with zipfile.ZipFile(dl / name, "w") as z:
+            files = {"bot/main.py": f"v{version}", "VERSION": str(version), "requirements.txt": "a", **extra}
+            for n, t in files.items():
+                z.writestr("kufar-bot/" + n, t)
+
+    pack("kufar-bot.zip", 7)
+    (dl / "kufar-bot (9).zip").write_text("недокачан")
+    assert update.run(root, [dl, tmp_path / "нет"]) == 0
+    pack("kufar-bot (1).zip", 8)
+    pack("kufar-bot (2).zip", 10, **{".env": "X", "kufar.db": "X", "../evil.txt": "X"})
+    assert update.run(root, [dl]) == update.UPDATED
+    assert (root / "bot/main.py").read_text() == "v10" and (root / "VERSION").read_text() == "10"
+    assert (root / ".env").read_text() == "TOKEN" and (root / "kufar.db").read_text() == "DB"
+    assert not (tmp_path / "evil.txt").exists() and (root / ".venv/ok").exists()
+    assert update.run(root, [dl]) == 0  # второй раз не ставит, вечного перезапуска нет
+    pack("kufar-bot (3).zip", 11, **{"requirements.txt": "b"})
+    assert update.run(root, [dl]) == update.UPDATED and not (root / ".venv/ok").exists()
+
+
+def test_update_from_github(tmp_path, monkeypatch):
+    import io
+    import urllib.error
+    import zipfile
+
+    from bot import update
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n, t in {"bot/main.py": "new", "VERSION": "9\n", "requirements.txt": "a"}.items():
+            z.writestr("kufar-bot-main/" + n, t)
+    root, tmp = tmp_path / "app", tmp_path / "tmp"
+    root.mkdir(); tmp.mkdir()
+    (root / "VERSION").write_text("8")
+    monkeypatch.setattr(update.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(buf.getvalue()))
+    assert update.from_github(tmp)
+    assert update.run(root, [tmp]) == update.UPDATED and (root / "bot/main.py").read_text() == "new"
+
+    def fail(error):
+        def f(*a, **k):
+            raise error
+        return f
+
+    for e in (urllib.error.HTTPError("u", 404, "x", {}, None), urllib.error.URLError("нет сети"), TimeoutError()):
+        monkeypatch.setattr(update.urllib.request, "urlopen", fail(e))
+        assert update.from_github(tmp) is None
