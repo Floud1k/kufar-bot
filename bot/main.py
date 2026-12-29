@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from contextlib import suppress
 from io import BytesIO
 
@@ -12,10 +13,10 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from . import catalog, config, luck, views
-from .db import DB
-from .deals import DEFAULT_DISCOUNT, Deal, Query, Watch, classify, evaluate, is_shop, parse_watch
+from .db import DB, NEW_AGE
+from .deals import DEFAULT_DISCOUNT, Deal, Query, Watch, classify, evaluate, explain, is_shop, parse_watch
 from .kufar import ITEM_RE, Ad, Kufar, KufarError
-from .pricing import find_market
+from .pricing import find_market, listed_time
 from .feed import BTN_LIST, MENU, Feed
 from .legit import MAX_PHOTOS, LegitChecker, LegitError
 
@@ -43,6 +44,7 @@ class App:
         self.captions: dict[int, str] = {}
         self.prompts: dict[int, asyncio.Task] = {}
         self.busy: set[int] = set()
+        self.refreshing: set[int] = set()
         self.luck_at = 0                       # какой особый запрос следующий
         self.luck_seen: set[tuple] = set()     # что уже проверяли на «удачу»
         self.feed = Feed(self)
@@ -222,15 +224,78 @@ class App:
                 chats[w.chat_id].append(w)
             for chat_id, own in chats.items():
                 try:
-                    await self.send_lucky(chat_id, ads)
-                    for w in own:
-                        for deal in self.deals_for(w, ads):
-                            await self.send_deal(chat_id, deal)
-                    for deal in self.auto_deals(chat_id, own, ads)[:AUTO_BATCH]:
-                        await self.send_deal(chat_id, deal, views.AUTO_HEADER)
-                    await self.feed.notify(chat_id)
+                    await self.process(chat_id, own, ads)
                 except TelegramForbiddenError:
                     log.warning("чат %s заблокировал бота", chat_id)
+
+    async def process(self, chat_id: int, watches: list[Watch], ads: list[Ad]) -> None:
+        await self.send_lucky(chat_id, ads)
+        for w in watches:
+            for deal in self.deals_for(w, ads):
+                await self.send_deal(chat_id, deal)
+        for deal in self.auto_deals(chat_id, watches, ads)[:AUTO_BATCH]:
+            await self.send_deal(chat_id, deal, views.AUTO_HEADER)
+        await self.feed.notify(chat_id)
+
+    def why_skipped(self, chat_id: int, ad: Ad) -> str:
+        found = explain(ad)
+        if isinstance(found, str):
+            return found
+        if not ad.price:
+            return "нет цены"
+        if is_shop(ad):
+            return "магазин"
+        if not self.db.shows_fakes(chat_id) and ad.price < catalog.fake_below(*found):
+            return "слишком дёшево для оригинала"
+        if not self.db.is_fresh(ad, self.db.only_new(chat_id)):
+            return "выложено до команды /new"
+        return "дорого, маленькая скидка или другая вещь"
+
+    async def refresh(self, chat_id: int) -> str:
+        """Проверить всё прямо сейчас и объяснить, что нашлось и что отсеялось."""
+        groups: dict[str, list[Watch]] = defaultdict(list)
+        for w in self.db.watches(chat_id):
+            groups[w.search].append(w)
+        if not groups:
+            return "У тебя нет запросов, поэтому искать нечего. Добавь, например: /add nike до 50, или все бренды: /all 40"
+        pages = 3 if len(groups) <= 10 else 1  # мало запросов: смотрим глубже, чтобы захватить все сутки
+        day_ago, failed = time.time() - NEW_AGE, 0
+        new, old, undated = {}, set(), set()
+        reasons: Counter = Counter()
+        for query, watches in groups.items():
+            try:
+                ads = await self.fetch(query, pages)
+            except KufarError as e:
+                log.warning("%s: %s", query, e)
+                failed += 1
+                continue
+            before = {ad.id for ad in ads if self.db.was_sent(chat_id, ad)}
+            await self.process(chat_id, watches, ads)
+            for ad in ads:
+                if not listed_time(ad):
+                    undated.add(ad.id)
+                elif self.db.listed_at(ad) >= day_ago and ad.id not in new:
+                    new[ad.id] = ad
+                    if ad.id in before:
+                        old.add(ad.id)
+        added = 0
+        for ad in new.values():
+            if ad.id in old:
+                continue
+            if self.db.was_sent(chat_id, ad):
+                added += 1
+            else:
+                reasons[self.why_skipped(chat_id, ad)] += 1
+        lines = [f"🔄 <b>Проверил запросов: {len(groups) - failed}</b>", f"Выложено за сутки: {len(new)}",
+                 f"✅ Добавил сейчас: {added}", f"👀 Находил раньше: {len(old)}"]
+        if reasons:
+            lines.append(f"🚫 Не подошло: {sum(reasons.values())}")
+            lines += [f"   • {views.escape(r)}: {n}" for r, n in reasons.most_common()]
+        if undated:
+            lines.append(f"❔ Без даты от Куфара: {len(undated)}")
+        if failed:
+            lines.append(f"⚠️ Куфар не ответил по запросам: {failed}")
+        return "\n".join(lines)
 
     async def poll_forever(self) -> None:
         while True:

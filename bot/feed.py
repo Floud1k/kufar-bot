@@ -20,8 +20,9 @@ from .deals import Deal
 
 log = logging.getLogger("feed")
 NOTICE_ITEMS = 10  # сколько вещей перечислять в одном уведомлении
-BTN_FEED, BTN_LIST = "🛍 Лента", "📋 Мои запросы"
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_FEED), KeyboardButton(text=BTN_LIST)]],
+BTN_FEED, BTN_REFRESH, BTN_LIST = "🛍 Лента", "🔄 Обновить", "📋 Мои запросы"
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_FEED), KeyboardButton(text=BTN_REFRESH)],
+                                     [KeyboardButton(text=BTN_LIST)]],
                            resize_keyboard=True, is_persistent=True)
 
 PRICES = [3000, 5000, 10000, 20000, 50000, 0]
@@ -116,7 +117,8 @@ class Feed:
             new = self.db.filters(chat_id)["sort"] == "new"
             text = ("За последние сутки под эти фильтры ничего не выложили.\nПосмотреть и то, что старше: кнопка ниже."
                     if new else "Под эти фильтры ничего нет.\nОслабь их или подожди новых находок.")
-            older = [[btn("🔥 Показать старше суток", "older")]] if new else []
+            older = [[btn("🔄 Обновить сейчас", "refresh")]]
+            older += [[btn("🔥 Показать старше суток", "older")]] if new else []
             return None, text, InlineKeyboardMarkup(
                 inline_keyboard=[*older, [btn("⚙️ Фильтры", "menu"), btn("♻️ Сбросить", "reset")]])
         pos = ids.index(ad_id) if ad_id in ids else 0
@@ -175,6 +177,25 @@ class Feed:
                 return
             await edit(await self._photo(url) if url else BufferedInputFile(BLANK, "blank.png"))
 
+    async def refresh(self, chat_id: int) -> None:
+        bot, busy = self.app.bot, self.app.refreshing
+        if chat_id in busy:
+            await bot.send_message(chat_id, "Уже проверяю, подожди немного")
+            return
+        busy.add(chat_id)
+        try:
+            n = len({w.search for w in self.db.watches(chat_id)})
+            wait = "меньше минуты" if n <= 6 else "несколько минут"
+            await bot.send_message(chat_id, f"🔄 Проверяю Куфар, это займёт {wait}…", reply_markup=MENU)
+            text = await self.app.refresh(chat_id)
+        except Exception:
+            log.exception("ошибка обновления")
+            text = "Не получилось обновить, подробности в окне бота на компьютере"
+        finally:
+            busy.discard(chat_id)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🛍 Смотреть ленту", "open")]])
+        await bot.send_message(chat_id, text, reply_markup=kb)
+
     # --- фильтры ---
 
     async def _edit_menu(self, m: Message, text: str, rows: list) -> None:
@@ -231,6 +252,11 @@ class Feed:
         async def feed(m: Message):
             await self.open(m.chat.id)
 
+        @r.message(Command("refresh"))
+        @r.message(F.text == BTN_REFRESH)
+        async def refresh(m: Message):
+            await self.refresh(m.chat.id)
+
         @r.callback_query(F.data.startswith("f:"))
         async def press(c: CallbackQuery):
             m, chat = c.message, c.message.chat.id
@@ -239,6 +265,10 @@ class Feed:
             if action in ("open", "item"):
                 await c.answer()
                 await self.open(chat, int(args[0]) if args else None)
+                return
+            if action == "refresh":
+                await c.answer()
+                await self.refresh(chat)
                 return
             if action == "go":
                 await self.show(m, int(args[0]))

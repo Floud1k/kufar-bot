@@ -307,6 +307,7 @@ async def test_commands_through_dispatcher(tmp_path):
     assert "Выключил" in await feed(message=msg("/auto off"))
     assert "Отслеживаю" in await feed(message=msg("/list"))
     assert "Отслеживаю" in await feed(message=msg("📋 Мои запросы"))
+    assert "Проверил запросов" in await feed(message=msg("🔄 Обновить"))
     assert "Лента пока пустая" in await feed(message=msg("🛍 Лента"))
     assert "Удалено" in await feed(message=msg("/clear"))
 
@@ -900,3 +901,28 @@ async def test_notify_each_new_item(tmp_path):
     app.db.set_filters(5, {"price": 100})
     await app.feed.open(5, 1)
     assert "Stone Island &lt;b&gt;" in bot.send_photo.call_args.kwargs["caption"]
+
+
+async def test_refresh_explains(tmp_path):
+    ads = [ad(id=1, price=4000, listed_at=ago(1)), ad(id=2, price=90000, listed_at=ago(1)),
+           ad(id=3, price=4000, listed_at=ago(1), company=True), ad(id=4, price=0, listed_at=ago(1)),
+           ad(id=5, price=4000, listed_at=ago(40)), ad(id=6, price=90000),
+           ad(id=7, subject="Чехол Stone Island", listed_at=ago(1)), ad(id=8, price=4500, listed_at=ago(2))]
+    app, bot, client = make_app(tmp_path, ads, push=False)
+    assert "нет запросов" in await app.refresh(5)
+    app.db.add_watch(5, "stone island", 5000, None)
+    app.db.mark_sent(5, ads[7])
+    text = await app.refresh(5)
+    for part in ("запросов: 1", "за сутки: 6", "Добавил сейчас: 1", "раньше: 1", "Не подошло: 4", "магазин: 1",
+                 "нет цены: 1", "не одежда или детское: 1", "дорого", "Без даты от Куфара: 1"):
+        assert part in text, (part, text)
+    assert client.search.call_args.kwargs["pages"] == 3
+    assert "Добавил сейчас: 0" in await app.refresh(5)
+    app.db.set_only_new(5, True)
+    app.db.c.execute("DELETE FROM sent")
+    assert "выложено до команды /new" in await app.refresh(5)
+    from bot.kufar import KufarError
+    client.search.side_effect = KufarError("нет связи")
+    assert "не ответил по запросам: 1" in await app.refresh(5)
+    await app.feed.refresh(5)
+    assert "🔄" in bot.send_message.call_args.args[1] and not app.refreshing
