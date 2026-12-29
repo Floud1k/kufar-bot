@@ -498,7 +498,6 @@ def test_update_from_github(tmp_path, monkeypatch):
     ("Nike Air force 1 experimental (dunk Stone island )", ("Nike", "кроссовки")),
     ("Кепка (Stone Island)", ("Stone Island", "шапка")),
     ("Stone Island cap", ("Stone Island", "шапка")),
-    ("MISSONI Cap (stone island, c.p. Company, MA.strum)", None),
     ("Патчи Stone Island Junior", None),
     ("Stone island junior ( c.p company, bape, gucci)", None),
     ("stone island", None),
@@ -546,3 +545,23 @@ async def test_auto_batch_limit(tmp_path):
     await app.poll_once()
     await app.poll_once()
     assert bot.send_message.await_count == 8
+
+
+@pytest.mark.parametrize("subject,want", [
+    ("Кроссовки Adidas Y-3", ("Y-3", "кроссовки")),
+    ("yohji yamamoto y-3 футболка", ("Y-3", "футболка")),
+    ("Ремень кожаный D&G", None),
+    ("Рубашка D&G", ("Dolce & Gabbana", "рубашка")),
+    ("Футболка Dolce&Gabbana", ("Dolce & Gabbana", "футболка")),
+    ("Поло Lyle & Scott", ("Lyle & Scott", "поло")),
+    ("Ботинки Dr. Martens 1460", ("Dr. Martens", "ботинки")),
+    ("Мартинсы черные", ("Dr. Martens", "ботинки")),
+    ("Угги UGG", ("UGG", "ботинки")),
+    ("Угги женские новые", None),
+    ("Духи Dior", None),
+    ("MISSONI Cap (stone island, c.p. Company, MA.strum)", ("Missoni", "шапка")),
+    ("Худи Bape shark", ("Bape", "худи")),
+    ("Куртка EA7 Emporio Armani", ("Armani", "куртка")),
+])
+def test_new_brands(subject, want):
+    assert classify(ad(subject=subject)) == want

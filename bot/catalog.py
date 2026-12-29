@@ -43,6 +43,32 @@ BRANDS: dict[str, list[str]] = {
     "Reebok": ["рибок"],
     "Vans": ["ванс", "вансы"],
     "Converse": ["конверс", "конверсы"],
+    "Bape": ["a bathing ape", "bathing ape", "бейп"],
+    "Raf Simons": ["раф симонс"],
+    "Y-3": ["y3", "y 3"],
+    "Yohji Yamamoto": ["yohji", "yamamoto", "ямамото", "йоджи ямамото"],
+    "Amiri": ["амири"],
+    "Dior": ["christian dior", "диор"],
+    "Vetements": ["ветементс"],
+    "Missoni": ["миссони"],
+    "Louis Vuitton": ["луи виттон", "луи витон", "louis vuiton", "lv"],
+    "Versace": ["версаче", "versus versace"],
+    "Dolce & Gabbana": ["dolce gabbana", "dolce&gabbana", "dolce and gabbana", "d&g", "дольче габбана",
+                        "дольче габана"],
+    "Dsquared2": ["dsquared", "дискваред"],
+    "Armani": ["emporio armani", "giorgio armani", "armani exchange", "ea7", "армани"],
+    "Kenzo": ["кензо"],
+    "Lyle & Scott": ["lyle scott", "lyle&scott", "lyle and scott", "лайл скотт"],
+    "Barbour": ["барбур"],
+    "Under Armour": ["under armor", "андер армор", "андер армур"],
+    "Timberland": ["тимберленд", "тимберленды"],
+    "Dr. Martens": ["dr martens", "dr.martens", "doc martens", "доктор мартинс", "доктор мартенс", "мартинсы"],
+    "UGG": ["ugg australia", "uggs"],  # «угги» не берём: так зовут любые валенки
+    "Ed Hardy": ["эд харди"],
+    "True Religion": ["тру религион"],
+    "Evisu": ["эвису"],
+    "Corteiz": ["crtz", "кортеиз"],
+    "Trapstar": ["трапстар"],
 }
 
 # Тип вещи -> начала слов, со знаком $ слово целиком. Порядок важен: «джинсовая куртка» это куртка.
@@ -51,7 +77,7 @@ TYPES: dict[str, list[str]] = {
                   "air max", "air force", "dunk", "yeezy", "samba", "gazelle", "campus", "air jordan", "аир макс",
                   "эир макс", "аир форс", "форсы", "данк", "самба",
                   "superstar", "суперстар", "stan smith", "стен смит"],
-    "ботинки": ["ботин", "сапог", "лофер", "туфл", "boots"],
+    "ботинки": ["ботин", "сапог", "лофер", "туфл", "boots", "угги", "мартинсы", "тимберленды"],
     "шорты": ["шорт", "shorts"],
     "худи": ["худи", "толстов", "свитшот", "зип", "кофт", "олимпийк", "hoodie", "sweatshirt", "zip"],
     "свитер": ["свитер", "джемпер", "кардиган", "пуловер", "лонгслив", "sweater", "longsleeve", "водолазк"],
@@ -176,7 +202,8 @@ def brand_of(subject: str, body: str = "") -> str | None:
     иначе это обычно спам тегами «nike adidas puma»."""
     found = find_brands(drop_tags(subject))
     if found:
-        return "Jordan" if "Jordan" in found else found[0]
+        # Линии внутри бренда важнее самого бренда: «Nike Air Jordan», «Adidas Y-3»
+        return next((b for b in ("Jordan", "Y-3") if b in found), found[0])
     found = find_brands(body)
     return found[0] if len(found) == 1 else None
 
