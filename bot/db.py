@@ -14,12 +14,13 @@ CREATE TABLE IF NOT EXISTS watches(
   max_price INTEGER, discount INTEGER, min_price INTEGER, UNIQUE(chat_id, query));
 CREATE TABLE IF NOT EXISTS ads(
   id INTEGER PRIMARY KEY, brand TEXT, kind TEXT, price INTEGER NOT NULL,
-  data TEXT NOT NULL, seen_at INTEGER NOT NULL);
+  data TEXT NOT NULL, seen_at INTEGER NOT NULL, seller TEXT);
 CREATE INDEX IF NOT EXISTS ads_market ON ads(brand, kind);
 CREATE TABLE IF NOT EXISTS sent(
   chat_id INTEGER, ad_id INTEGER, price INTEGER, PRIMARY KEY(chat_id, ad_id));
 CREATE TABLE IF NOT EXISTS auto(chat_id INTEGER PRIMARY KEY, percent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS show_fakes(chat_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS no_luck(chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
@@ -33,6 +34,9 @@ class DB:
         self.c.executescript(SCHEMA)
         if "min_price" not in [r[1] for r in self.c.execute("PRAGMA table_info(watches)")]:
             self.c.execute("ALTER TABLE watches ADD COLUMN min_price INTEGER")  # база от старой версии
+        if "seller" not in [r[1] for r in self.c.execute("PRAGMA table_info(ads)")]:
+            self.c.execute("ALTER TABLE ads ADD COLUMN seller TEXT")
+        self.c.execute("CREATE INDEX IF NOT EXISTS ads_seller ON ads(seller)")
 
     def add_watch(self, chat_id: int, query: str, max_price: int | None, discount: int | None,
                   min_price: int | None = None) -> Watch:
@@ -71,12 +75,26 @@ class DB:
         self.c.execute("INSERT OR IGNORE INTO show_fakes VALUES(?)" if on else
                        "DELETE FROM show_fakes WHERE chat_id=?", (chat_id,))
 
+    def seller_ads(self, seller: str) -> int:
+        """Сколько брендовых объявлений этого продавца мы видели."""
+        return self.c.execute("SELECT COUNT(*) FROM ads WHERE seller=? AND brand IS NOT NULL",
+                              (seller,)).fetchone()[0] if seller else 0
+
+    def luck(self, chat_id: int) -> bool:
+        return self.c.execute("SELECT 1 FROM no_luck WHERE chat_id=?", (chat_id,)).fetchone() is None
+
+    def set_luck(self, chat_id: int, on: bool) -> None:
+        self.c.execute("DELETE FROM no_luck WHERE chat_id=?" if on else
+                       "INSERT OR IGNORE INTO no_luck VALUES(?)", (chat_id,))
+
     def save_ad(self, ad: Ad) -> None:
         brand, kind = classify(ad) or (None, None)
         self.c.execute(
-            "INSERT INTO ads VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-            "brand=excluded.brand,kind=excluded.kind,price=excluded.price,data=excluded.data,seen_at=excluded.seen_at",
-            (ad.id, brand, kind, ad.price, json.dumps(asdict(ad), ensure_ascii=False), int(time.time())))
+            "INSERT INTO ads(id,brand,kind,price,data,seen_at,seller) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "brand=excluded.brand,kind=excluded.kind,price=excluded.price,data=excluded.data,seen_at=excluded.seen_at,"
+            "seller=excluded.seller",
+            (ad.id, brand, kind, ad.price, json.dumps(asdict(ad), ensure_ascii=False), int(time.time()),
+             ad.seller))
 
     def ad(self, ad_id: int) -> Ad | None:
         row = self.c.execute("SELECT data FROM ads WHERE id=?", (ad_id,)).fetchone()

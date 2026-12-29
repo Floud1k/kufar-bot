@@ -34,6 +34,7 @@ class Ad:
     company: bool = False
     images: list[str] = field(default_factory=list)
     listed_at: str = ""
+    seller: str = ""
     hint: str = ""  # остальные поля объявления: вид одежды и подобное
 
 
@@ -80,6 +81,7 @@ def parse_ad(raw: dict) -> Ad:
         company=bool(raw.get("company_ad")),
         images=[u for u in map(_image_url, raw.get("images") or []) if u],
         listed_at=raw.get("list_time") or "",
+        seller=str(raw.get("account_id") or ""),
         hint="; ".join(v for k, v in params.items() if v and k and k not in _NOT_HINT and "size" not in k),
     )
 

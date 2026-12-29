@@ -73,6 +73,32 @@ BRANDS: dict[str, list[str]] = {
     "Cavempt": ["cav empt"],
 }
 
+# Как бренд пишут с ошибками. Такие объявления мало кто находит, по ним ищет режим «удача».
+TYPOS: dict[str, list[str]] = {
+    "Stone Island": ["stone iland", "ston island", "stoun island", "stone ireland", "стон исланд", "стоун исланд",
+                     "стоне исланд"],
+    "C.P. Company": ["cp compani", "c p company"],
+    "Moncler": ["monkler", "манклер", "монклэр"],
+    "Burberry": ["burbery", "burberi", "бурберри", "барберри"],
+    "Ralph Lauren": ["ralf lauren", "ralph loren", "ralf loren", "ральф лаурен"],
+    "Carhartt": ["carhart", "carhard", "кархард"],
+    "The North Face": ["nort face", "north fase", "north fece", "нортфейс", "норд фейс"],
+    "Arc'teryx": ["arcterix", "arkterix", "арктерекс"],
+    "Balenciaga": ["balensiaga", "balenciga", "баленсьяга"],
+    "Lacoste": ["lakoste", "lacosta", "лакоста"],
+    "Levi's": ["livis", "ливайс", "levi strauss"],
+    "Tommy Hilfiger": ["tomy hilfiger", "tommy hilfinger", "томи хилфигер", "томми хилфингер"],
+    "Napapijri": ["napapiri", "napapijiri"],
+    "Stussy": ["stusy", "стасси"],
+    "Salomon": ["solomon", "соломон"],
+    "Gucci": ["guchi", "gucchi", "гучи"],
+    "Versace": ["versache", "версачи"],
+    "Louis Vuitton": ["luis vuitton", "louis viton", "луи вутон"],
+    "Dr. Martens": ["dr martins", "dr. martins", "мартенсы"],
+    "Fred Perry": ["fred pery", "фред пери"],
+    "Hugo Boss": ["hugo bos", "хуго бос"],
+}
+
 # Тип вещи -> начала слов, со знаком $ слово целиком. Порядок важен: «джинсовая куртка» это куртка.
 TYPES: dict[str, list[str]] = {
     "кроссовки": ["кроссов", "кросовк", "кеды", "sneaker", "найки", "джорданы",
@@ -198,7 +224,7 @@ def _brand_re(names: list[str]) -> re.Pattern:
     return re.compile(rf"(?<!\w)(?:{alts})(?!\w)")
 
 
-_BRAND_RE = {b: _brand_re([b, *aliases]) for b, aliases in BRANDS.items()}
+_BRAND_RE = {b: _brand_re([b, *aliases, *TYPOS.get(b, [])]) for b, aliases in BRANDS.items()}
 _TYPE_RE = {t: re.compile(r"(?<!\w)(?:" + "|".join(
     re.escape(x[:-1]) + r"(?!\w)" if x.endswith("$") else re.escape(x) for x in s) + ")") for t, s in TYPES.items()}
 

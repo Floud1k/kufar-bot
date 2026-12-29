@@ -24,6 +24,8 @@ HELP = """<b>Ищу брендовую одежду на Куфаре дешев
 /auto off: не кидать лишнего
 /pal on: показывать и то, что слишком дёшево для оригинала (обычно скрываю)
 
+/luck off: не искать 🍀 продавцов, которые не знают, что продают (обычно ищу сам)
+
 /all 50: следить сразу за всеми брендами, скидка от 50%
 /list: что отслеживаю, там же удаление
 /clear: удалить всё
@@ -69,9 +71,16 @@ def watch_text(w: Watch) -> str:
     return ", ".join(parts)
 
 
-def deal_text(d: Deal, auto: bool = False) -> str:
+AUTO_HEADER = "🔥 <b>Сам нашёл, хотя в запросы не входит</b>"
+
+
+def luck_header(why: list[str]) -> str:
+    return f"🍀 <b>Похоже, продавец не в теме</b>\n<i>{escape(', '.join(why))}</i>"
+
+
+def deal_text(d: Deal, header: str = "") -> str:
     ad = d.ad
-    lines = ["🔥 <b>Сам нашёл, хотя в запросы не входит</b>"] if auto else []
+    lines = [header] if header else []
     lines += [f"<b>{escape(ad.subject[:150])}</b>", f"💰 <b>{money(ad.price)}</b>"]
     if d.market:
         diff = (f"эта на {d.percent}% дешевле" if d.percent > 0 else

@@ -11,9 +11,9 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from . import catalog, config, views
+from . import catalog, config, luck, views
 from .db import DB
-from .deals import Deal, Query, Watch, classify, evaluate, parse_watch
+from .deals import DEFAULT_DISCOUNT, Deal, Query, Watch, classify, evaluate, is_shop, parse_watch
 from .kufar import ITEM_RE, Ad, Kufar, KufarError
 from .pricing import find_market
 from .legit import MAX_PHOTOS, LegitChecker, LegitError
@@ -42,6 +42,8 @@ class App:
         self.captions: dict[int, str] = {}
         self.prompts: dict[int, asyncio.Task] = {}
         self.busy: set[int] = set()
+        self.luck_at = 0                       # какой особый запрос следующий
+        self.luck_seen: set[tuple] = set()     # что уже проверяли на «удачу»
         self.router = Router()
         self._routes()
 
@@ -68,19 +70,71 @@ class App:
         any_item = Watch(0, chat_id, " ".join(f"-{w}" for w in minus), None, percent)
         return sorted(self.deals_for(any_item, ads), key=lambda d: (d.too_cheap, -(d.percent or 0)))
 
+    async def send_lucky(self, chat_id: int, ads: list[Ad]) -> None:
+        """Продавец не в теме и цена низкая. Порог пали здесь не действует: ради таких вещей и ищем."""
+        if not self.db.luck(chat_id):
+            return
+        any_item = Watch(0, chat_id, "", None, None)
+        sent = 0
+        for ad in {a.id: a for a in ads}.values():
+            key = (chat_id, ad.id, ad.price)
+            found = classify(ad)
+            if sent >= AUTO_BATCH or key in self.luck_seen or not found or self.db.was_sent(chat_id, ad):
+                continue
+            sellers = self.db.seller_ads(ad.seller)
+            if luck.reasons(ad, found[0], sellers)[0] < luck.NEED - 1:
+                continue
+            deal = evaluate(any_item, ad, self.db.comps(*found), hide_fakes=False)
+            cheap = deal and (ad.price < catalog.fake_below(*found) or (deal.percent or 0) >= DEFAULT_DISCOUNT)
+            if not cheap:
+                continue
+            self.luck_seen.add(key)
+            # В поиске описание бывает обрезано, а «реплика» часто в конце: читаем целиком
+            try:
+                page = await self.kufar.item(ad.id)
+            except KufarError:
+                page = None
+            if page and page.body:
+                ad.body = page.body
+            score, why = luck.reasons(ad, found[0], sellers)
+            if score < luck.NEED or classify(ad) != found or is_shop(ad):
+                continue
+            await self.send_deal(chat_id, deal, views.luck_header(why))
+            sent += 1
+
+    async def hunt(self) -> None:
+        """Каждый круг несколько запросов из списка «удачи», по очереди."""
+        chats = {w.chat_id for w in self.db.watches()} & self.cfg.allowed_users
+        chats = [c for c in chats if self.db.luck(c)]
+        if not chats:
+            return
+        for _ in range(luck.PER_ROUND):
+            query = luck.QUERIES[self.luck_at % len(luck.QUERIES)]
+            self.luck_at += 1
+            try:
+                ads = await self.fetch(query)
+            except KufarError as e:
+                log.warning("%s: %s", query, e)
+                continue
+            for chat_id in chats:
+                try:
+                    await self.send_lucky(chat_id, ads)
+                except TelegramForbiddenError:
+                    log.warning("чат %s заблокировал бота", chat_id)
+
     async def fetch(self, query: str, pages: int = 1) -> list[Ad]:
         ads = await self.kufar.search(query, pages=pages)
         for ad in ads:
             self.db.save_ad(ad)
         return ads
 
-    async def send_deal(self, chat_id: int, deal: Deal, auto: bool = False) -> None:
+    async def send_deal(self, chat_id: int, deal: Deal, header: str = "") -> None:
         buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
         if self.legit:
             buttons.append(InlineKeyboardButton(text="🔍 Легит-чек", callback_data=f"legit:{deal.ad.id}"))
         kb = InlineKeyboardMarkup(inline_keyboard=[
             buttons, [InlineKeyboardButton(text="💲 За сколько продали на eBay", url=views.ebay_url(deal))]])
-        text = views.deal_text(deal, auto)
+        text = views.deal_text(deal, header)
         if self.db.was_sent(chat_id, deal.ad):  # успел отправить параллельный поиск
             return
         self.db.mark_sent(chat_id, deal.ad)
@@ -115,7 +169,7 @@ class App:
             self.db.mark_sent(watch.chat_id, deal.ad)
         autos = self.auto_deals(watch.chat_id, [watch], everything)
         for deal in autos[:AUTO_BATCH]:
-            await self.send_deal(watch.chat_id, deal, auto=True)
+            await self.send_deal(watch.chat_id, deal, views.AUTO_HEADER)
         for deal in autos[AUTO_BATCH:]:
             self.db.mark_sent(watch.chat_id, deal.ad)
         return len(deals)
@@ -136,11 +190,12 @@ class App:
                 chats[w.chat_id].append(w)
             for chat_id, own in chats.items():
                 try:
+                    await self.send_lucky(chat_id, ads)
                     for w in own:
                         for deal in self.deals_for(w, ads):
                             await self.send_deal(chat_id, deal)
                     for deal in self.auto_deals(chat_id, own, ads)[:AUTO_BATCH]:
-                        await self.send_deal(chat_id, deal, auto=True)
+                        await self.send_deal(chat_id, deal, views.AUTO_HEADER)
                 except TelegramForbiddenError:
                     log.warning("чат %s заблокировал бота", chat_id)
 
@@ -148,6 +203,7 @@ class App:
         while True:
             try:
                 await self.poll_once()
+                await self.hunt()
                 self.db.cleanup()
             except Exception:
                 log.exception("ошибка в цикле поиска")
@@ -281,6 +337,14 @@ class App:
             else:
                 now = self.db.auto(m.chat.id)
                 await m.answer(f"Сейчас: {f'от {now}%' if now else 'выключено'}. Поменять: /auto 40 или /auto off")
+
+        @r.message(Command("luck"))
+        async def luck_(m: Message, command: CommandObject):
+            arg = (command.args or "").strip().lower()
+            if arg in ("on", "off"):
+                self.db.set_luck(m.chat.id, arg == "on")
+            await m.answer("🍀 Ищу продавцов, которые не знают, что продают. Выключить: /luck off"
+                           if self.db.luck(m.chat.id) else "🍀 Выключено. Включить: /luck on")
 
         @r.message(Command("pal"))
         async def pal(m: Message, command: CommandObject):

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from aiohttp import web, ClientSession
 
-from bot import catalog, kufar, views
+from bot import catalog, kufar, luck, views
 from bot.config import Config
 from bot.db import DB
 from bot.deals import Query, Watch, classify, evaluate, parse_watch
@@ -289,6 +289,8 @@ async def test_commands_through_dispatcher(tmp_path):
     assert "Готово" in await feed(message=msg("/all 50"))
     assert "от 40%" in await feed(message=msg("/auto"))
     assert "30%" in await feed(message=msg("/auto 30"))
+    assert "Выключено" in await feed(message=msg("/luck off"))
+    assert "Ищу" in await feed(message=msg("/luck on"))
     assert "Показываю" in await feed(message=msg("/pal on"))
     assert "Скрываю" in await feed(message=msg("/pal off"))
     assert "Выключил" in await feed(message=msg("/auto off"))
@@ -647,3 +649,51 @@ def test_ebay_link():
 
 def test_floor_table_names_exist():
     assert set(FLOORS) <= set(catalog.BRANDS)
+
+
+@pytest.mark.parametrize("subject,body,sellers,lucky", [
+    ("Кофта Stone Island", "Сын вырос, не носит", 1, True),
+    ("Куртка мужская", "Фирма ralf lauren, привезли из Германии", 1, True),
+    ("Свитер burbery", "муж не носит", 0, True),
+    ("Кофта Stone Island", "Сын вырос, не носит", 9, False),            # у продавца куча брендовых
+    ("Кофта Stone Island", "архив, opium, сын вырос", 1, False),
+    ("Кофта Stone Island", "сын вырос. nike gucci prada", 1, False),
+    ("Худи Stone Island", "состояние 9/10, не подошел", 1, False),
+    ("Худи Stone Island", "Продам, оригинал", 1, False),
+])
+def test_luck_reasons(subject, body, sellers, lucky):
+    a = ad(subject=subject, body=body)
+    assert (luck.reasons(a, classify(a)[0], sellers)[0] >= luck.NEED) is lucky
+
+
+async def test_luck_beats_fake_floor_but_reads_full_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "FAKE_BELOW", FLOORS)
+    naive = dict(subject="Кофта Stone Island", price=4000, body="Сын вырос, не носит")
+    ads = [ad(id=1, seller="a", **naive), ad(id=2, seller="b", **naive)]
+    app, bot, client = make_app(tmp_path, ads)
+    client.item.side_effect = lambda i: ad(id=i, body="Сын вырос, не носит." + (" Это реплика" if i == 2 else ""))
+    app.db.add_watch(5, "nike dunk", 5000, None)
+    await app.hunt()
+    await app.hunt()
+    assert bot.send_message.await_count == 1 and client.item.await_count == 2
+    text = bot.send_message.call_args.args[1]
+    assert "не в теме" in text and "родных" in text
+    assert client.search.await_count == 2 * luck.PER_ROUND
+    app.db.set_luck(5, False)
+    await app.hunt()
+    assert client.search.await_count == 2 * luck.PER_ROUND
+
+
+def test_typos_recognised_and_old_ads_table(tmp_path):
+    import sqlite3
+    for brand, names in catalog.TYPOS.items():
+        for n in names:
+            assert catalog.brand_of("Куртка " + n) == brand, n
+    p = str(tmp_path / "o.db")
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE ads(id INTEGER PRIMARY KEY, brand TEXT, kind TEXT, price INTEGER NOT NULL,"
+              " data TEXT NOT NULL, seen_at INTEGER NOT NULL)")
+    c.commit(); c.close()
+    db = DB(p)
+    db.save_ad(ad(id=1, seller="z")); db.save_ad(ad(id=2, seller="z"))
+    assert db.seller_ads("z") == 2 and db.seller_ads("") == 0
