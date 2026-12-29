@@ -52,8 +52,10 @@ class App:
     def deals_for(self, watch: Watch, ads: list[Ad]) -> list[Deal]:
         deals, comps = [], {}
         hide_fakes = not self.db.shows_fakes(watch.chat_id)
+        since = self.db.only_new(watch.chat_id)
         for ad in {a.id: a for a in ads}.values():
-            if self.db.was_sent(watch.chat_id, ad) or not (found := classify(ad)):
+            if self.db.was_sent(watch.chat_id, ad) or not self.db.is_fresh(ad, since) \
+                    or not (found := classify(ad)):
                 continue
             if found not in comps:
                 comps[found] = self.db.comps(*found)
@@ -75,11 +77,13 @@ class App:
         if not self.db.luck(chat_id):
             return
         any_item = Watch(0, chat_id, "", None, None)
+        since = self.db.only_new(chat_id)
         sent = 0
         for ad in {a.id: a for a in ads}.values():
             key = (chat_id, ad.id, ad.price)
             found = classify(ad)
-            if sent >= AUTO_BATCH or key in self.luck_seen or not found or self.db.was_sent(chat_id, ad):
+            if sent >= AUTO_BATCH or key in self.luck_seen or not found or self.db.was_sent(chat_id, ad) \
+                    or not self.db.is_fresh(ad, since):
                 continue
             sellers = self.db.seller_ads(ad.seller)
             if luck.reasons(ad, found[0], sellers)[0] < luck.NEED - 1:
@@ -337,6 +341,14 @@ class App:
             else:
                 now = self.db.auto(m.chat.id)
                 await m.answer(f"Сейчас: {f'от {now}%' if now else 'выключено'}. Поменять: /auto 40 или /auto off")
+
+        @r.message(Command("new"))
+        async def new(m: Message, command: CommandObject):
+            on = (command.args or "").strip().lower() != "off"
+            self.db.set_only_new(m.chat.id, on)
+            await m.answer("Включил. Шлю только то, что выложат с этой минуты, старое не трогаю.\n"
+                           "Начать отсчёт заново: /new\nВыключить: /new off" if on else
+                           "Выключил. Снова шлю и то, что уже висит.")
 
         @r.message(Command("luck"))
         async def luck_(m: Message, command: CommandObject):

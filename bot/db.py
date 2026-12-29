@@ -6,7 +6,7 @@ from dataclasses import asdict
 from . import catalog
 from .deals import Watch, classify, is_shop
 from .kufar import Ad
-from .pricing import Comp
+from .pricing import Comp, listed_time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watches(
@@ -14,13 +14,15 @@ CREATE TABLE IF NOT EXISTS watches(
   max_price INTEGER, discount INTEGER, min_price INTEGER, UNIQUE(chat_id, query));
 CREATE TABLE IF NOT EXISTS ads(
   id INTEGER PRIMARY KEY, brand TEXT, kind TEXT, price INTEGER NOT NULL,
-  data TEXT NOT NULL, seen_at INTEGER NOT NULL, seller TEXT);
+  data TEXT NOT NULL, seen_at INTEGER NOT NULL, seller TEXT,
+  first_seen INTEGER);
 CREATE INDEX IF NOT EXISTS ads_market ON ads(brand, kind);
 CREATE TABLE IF NOT EXISTS sent(
   chat_id INTEGER, ad_id INTEGER, price INTEGER, PRIMARY KEY(chat_id, ad_id));
 CREATE TABLE IF NOT EXISTS auto(chat_id INTEGER PRIMARY KEY, percent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS show_fakes(chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS no_luck(chat_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS only_new(chat_id INTEGER PRIMARY KEY, since INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
@@ -36,6 +38,9 @@ class DB:
             self.c.execute("ALTER TABLE watches ADD COLUMN min_price INTEGER")  # база от старой версии
         if "seller" not in [r[1] for r in self.c.execute("PRAGMA table_info(ads)")]:
             self.c.execute("ALTER TABLE ads ADD COLUMN seller TEXT")
+        if "first_seen" not in [r[1] for r in self.c.execute("PRAGMA table_info(ads)")]:
+            self.c.execute("ALTER TABLE ads ADD COLUMN first_seen INTEGER")
+            self.c.execute("UPDATE ads SET first_seen=seen_at")
         self.c.execute("CREATE INDEX IF NOT EXISTS ads_seller ON ads(seller)")
 
     def add_watch(self, chat_id: int, query: str, max_price: int | None, discount: int | None,
@@ -87,14 +92,34 @@ class DB:
         self.c.execute("DELETE FROM no_luck WHERE chat_id=?" if on else
                        "INSERT OR IGNORE INTO no_luck VALUES(?)", (chat_id,))
 
+    def only_new(self, chat_id: int) -> int:
+        """С какого времени слать объявления, 0 = слать все."""
+        row = self.c.execute("SELECT since FROM only_new WHERE chat_id=?", (chat_id,)).fetchone()
+        return row[0] if row else 0
+
+    def set_only_new(self, chat_id: int, on: bool) -> None:
+        if on:
+            self.c.execute("INSERT OR REPLACE INTO only_new VALUES(?,?)", (chat_id, int(time.time())))
+        else:
+            self.c.execute("DELETE FROM only_new WHERE chat_id=?", (chat_id,))
+
+    def is_fresh(self, ad: Ad, since: int) -> bool:
+        """Выложено после since. Поднятое старое тоже получает новую дату, поэтому
+        отдельно проверяем, что бот не видел это объявление раньше."""
+        if not since:
+            return True
+        listed = listed_time(ad)
+        row = self.c.execute("SELECT first_seen FROM ads WHERE id=?", (ad.id,)).fetchone()
+        return bool(listed and listed.timestamp() >= since and (not row or (row[0] or 0) >= since))
+
     def save_ad(self, ad: Ad) -> None:
         brand, kind = classify(ad) or (None, None)
         self.c.execute(
-            "INSERT INTO ads(id,brand,kind,price,data,seen_at,seller) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "INSERT INTO ads(id,brand,kind,price,data,seen_at,seller,first_seen) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
             "brand=excluded.brand,kind=excluded.kind,price=excluded.price,data=excluded.data,seen_at=excluded.seen_at,"
             "seller=excluded.seller",
             (ad.id, brand, kind, ad.price, json.dumps(asdict(ad), ensure_ascii=False), int(time.time()),
-             ad.seller))
+             ad.seller, int(time.time())))
 
     def ad(self, ad_id: int) -> Ad | None:
         row = self.c.execute("SELECT data FROM ads WHERE id=?", (ad_id,)).fetchone()

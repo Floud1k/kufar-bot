@@ -119,14 +119,19 @@ _HAGGLE = re.compile(r"(?<!\w)торг(?!\w)|(?<!\w)торгуюсь|уступ�
 _URGENT = re.compile(r"(?<!\w)срочно|нужны деньги|переезд|(?<!не )(?<!\w)подошел размер|не подош")
 
 
-def days_listed(ad: Ad) -> int | None:
+def listed_time(ad: Ad) -> datetime | None:
     try:
         t = datetime.fromisoformat(ad.listed_at.replace("Z", "+00:00"))
     except ValueError:
         return None
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
-    return max(0, (datetime.now(timezone.utc) - t).days)
+    return t
+
+
+def days_listed(ad: Ad) -> int | None:
+    t = listed_time(ad)
+    return max(0, (datetime.now(timezone.utc) - t).days) if t else None
 
 
 def estimate_haggle(ad: Ad, market: Market | None) -> Haggle:

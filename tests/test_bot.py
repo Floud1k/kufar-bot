@@ -289,6 +289,8 @@ async def test_commands_through_dispatcher(tmp_path):
     assert "Готово" in await feed(message=msg("/all 50"))
     assert "от 40%" in await feed(message=msg("/auto"))
     assert "30%" in await feed(message=msg("/auto 30"))
+    assert "с этой минуты" in await feed(message=msg("/new"))
+    assert "Выключил" in await feed(message=msg("/new off"))
     assert "Выключено" in await feed(message=msg("/luck off"))
     assert "Ищу" in await feed(message=msg("/luck on"))
     assert "Показываю" in await feed(message=msg("/pal on"))
@@ -697,3 +699,29 @@ def test_typos_recognised_and_old_ads_table(tmp_path):
     db = DB(p)
     db.save_ad(ad(id=1, seller="z")); db.save_ad(ad(id=2, seller="z"))
     assert db.seller_ads("z") == 2 and db.seller_ads("") == 0
+
+
+async def test_only_new(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    def at(minutes):
+        return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    old = ad(id=1, price=4000, listed_at=at(-60))
+    app, bot, client = make_app(tmp_path, [old])
+    app.db.add_watch(5, "stone island", 5000, None)
+    app.db.save_ad(ad(id=2, price=4000, listed_at=at(-90)))             # бот видел раньше
+    app.db.c.execute("UPDATE ads SET first_seen=first_seen-600")
+    app.db.set_only_new(5, True)
+    bumped = ad(id=2, price=4000, listed_at=at(1))                       # старое, но подняли
+    lucky_old = ad(id=4, price=4000, listed_at=at(-60), body="Сын вырос, не носит")
+    client.search.return_value = [old, bumped, lucky_old, ad(id=5, price=4000)]
+    await app.poll_once()
+    await app.hunt()
+    assert bot.send_message.await_count == 0
+    client.search.return_value = [old, ad(id=3, price=4000, listed_at=at(1))]
+    await app.poll_once()
+    assert bot.send_message.await_count == 1
+    app.db.set_only_new(5, False)
+    await app.poll_once()
+    assert bot.send_message.await_count == 2                             # старое снова приходит
