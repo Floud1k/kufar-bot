@@ -17,9 +17,11 @@ CREATE TABLE IF NOT EXISTS ads(
 CREATE INDEX IF NOT EXISTS ads_market ON ads(brand, kind);
 CREATE TABLE IF NOT EXISTS sent(
   chat_id INTEGER, ad_id INTEGER, price INTEGER, PRIMARY KEY(chat_id, ad_id));
+CREATE TABLE IF NOT EXISTS auto(chat_id INTEGER PRIMARY KEY, percent INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
+AUTO_DEFAULT = 40  # с какой выгоды присылать находки вне запросов
 
 
 class DB:
@@ -51,6 +53,14 @@ class DB:
 
     def clear(self, chat_id: int) -> int:
         return self.c.execute("DELETE FROM watches WHERE chat_id=?", (chat_id,)).rowcount
+
+    def auto(self, chat_id: int) -> int:
+        """Процент для находок вне запросов, 0 = выключено."""
+        row = self.c.execute("SELECT percent FROM auto WHERE chat_id=?", (chat_id,)).fetchone()
+        return row[0] if row else AUTO_DEFAULT
+
+    def set_auto(self, chat_id: int, percent: int) -> None:
+        self.c.execute("INSERT OR REPLACE INTO auto VALUES(?,?)", (chat_id, percent))
 
     def save_ad(self, ad: Ad) -> None:
         brand, kind = classify(ad) or (None, None)

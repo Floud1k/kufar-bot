@@ -278,6 +278,9 @@ async def test_commands_through_dispatcher(tmp_path):
     assert [m.text for m in sent] == ["Фото: 3 из 10. Можешь докинуть ещё или проверяй."]
     assert "Есть сомнения" in await feed(callback_query=press("photos:go"))
     assert "Готово" in await feed(message=msg("/all 50"))
+    assert "от 40%" in await feed(message=msg("/auto"))
+    assert "30%" in await feed(message=msg("/auto 30"))
+    assert "Выключил" in await feed(message=msg("/auto off"))
     assert "Отслеживаю" in await feed(message=msg("/list"))
     assert "Удалено" in await feed(message=msg("/clear"))
 
@@ -512,3 +515,34 @@ async def test_selftest_output(monkeypatch, capsys):
     await selftest.main("stone island")
     out = capsys.readouterr().out
     assert "подходит 1" in out and "не написано, что за вещь: 1" in out and "нет цены: 1" in out and "[8110]" in out
+
+
+async def test_auto_deals_outside_watch(tmp_path):
+    pool = [ad(id=i, price=20000) for i in range(1, 12)]
+    ads = pool + [ad(id=50, price=11000), ad(id=51, price=13000), ad(id=52, price=10000, body="цвет красный"),
+                  ad(id=53, price=10000, company=True)]
+    app, bot, _ = make_app(tmp_path, ads)
+    app.db.add_watch(5, "stone island -красный", 5000, None)  # до 50 BYN, ничего не подходит
+    await app.poll_once()
+    await app.poll_once()
+    assert bot.send_message.await_count == 1  # 45% выгоды; 35%, минус-слово и магазин не шлём
+    assert "Сам нашёл" in bot.send_message.call_args.args[1] and "45% дешевле" in bot.send_message.call_args.args[1]
+    app.db.set_auto(5, 30)
+    await app.poll_once()
+    assert bot.send_message.await_count == 2
+    app, bot, _ = make_app(tmp_path / "..", ads)
+    app.db.add_watch(5, "stone island", 5000, None)
+    app.db.set_auto(5, 0)
+    await app.poll_once()
+    assert bot.send_message.await_count == 0
+
+
+async def test_auto_batch_limit(tmp_path):
+    ads = [ad(id=i, price=20000) for i in range(1, 30)] + [ad(id=i, price=10000) for i in range(50, 58)]
+    app, bot, _ = make_app(tmp_path, ads)
+    app.db.add_watch(5, "stone island", 5000, None)
+    await app.poll_once()
+    assert bot.send_message.await_count == 5
+    await app.poll_once()
+    await app.poll_once()
+    assert bot.send_message.await_count == 8

@@ -20,6 +20,7 @@ from .legit import MAX_PHOTOS, LegitChecker, LegitError
 
 log = logging.getLogger("bot")
 FIRST_BATCH = 5  # сколько лучших находок прислать сразу после /add
+AUTO_BATCH = 5   # сколько находок вне запросов слать за один круг, остальные уйдут в следующий
 
 
 class Access(BaseMiddleware):
@@ -57,18 +58,27 @@ class App:
                 deals.append(deal)
         return deals
 
+    def auto_deals(self, chat_id: int, watches: list[Watch], ads: list[Ad]) -> list[Deal]:
+        """Выгодное из всего, что попалось в поиске, даже мимо запроса. Слова с минусом уважаем."""
+        percent = self.db.auto(chat_id)
+        if not percent:
+            return []
+        minus = sorted({w for x in watches for w in Query.parse(x.query).minus})
+        any_item = Watch(0, chat_id, " ".join(f"-{w}" for w in minus), None, percent)
+        return sorted(self.deals_for(any_item, ads), key=lambda d: (d.too_cheap, -(d.percent or 0)))
+
     async def fetch(self, query: str, pages: int = 1) -> list[Ad]:
         ads = await self.kufar.search(query, pages=pages)
         for ad in ads:
             self.db.save_ad(ad)
         return ads
 
-    async def send_deal(self, chat_id: int, deal: Deal) -> None:
+    async def send_deal(self, chat_id: int, deal: Deal, auto: bool = False) -> None:
         buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
         if self.legit:
             buttons.append(InlineKeyboardButton(text="🔍 Легит-чек", callback_data=f"legit:{deal.ad.id}"))
         kb = InlineKeyboardMarkup(inline_keyboard=[buttons])
-        text = views.deal_text(deal)
+        text = views.deal_text(deal, auto)
         if self.db.was_sent(chat_id, deal.ad):  # успел отправить параллельный поиск
             return
         self.db.mark_sent(chat_id, deal.ad)
@@ -89,16 +99,22 @@ class App:
         """Собирает рыночные цены и шлёт лучшее из того, что уже висит."""
         brand = catalog.brand_of(watch.search)
         ads = await self.fetch(watch.search, pages=3)
+        everything = list(ads)
         kind = catalog.type_of(watch.search)
         # Для точного сравнения нужны ещё вещи того же бренда и типа
         for extra in (f"{brand} {kind}" if kind else None, brand):
             if extra and catalog.norm(extra) != watch.search:
-                await self.fetch(extra, pages=3)
+                everything += await self.fetch(extra, pages=3)
         deals = self.deals_for(watch, ads)
         deals.sort(key=lambda d: (d.too_cheap, -(d.percent or 0), d.ad.price))
         for deal in deals[:FIRST_BATCH]:
             await self.send_deal(watch.chat_id, deal)
         for deal in deals[FIRST_BATCH:]:
+            self.db.mark_sent(watch.chat_id, deal.ad)
+        autos = self.auto_deals(watch.chat_id, [watch], everything)
+        for deal in autos[:AUTO_BATCH]:
+            await self.send_deal(watch.chat_id, deal, auto=True)
+        for deal in autos[AUTO_BATCH:]:
             self.db.mark_sent(watch.chat_id, deal.ad)
         return len(deals)
 
@@ -113,13 +129,18 @@ class App:
             except KufarError as e:
                 log.warning("%s: %s", query, e)
                 continue
+            chats: dict[int, list[Watch]] = defaultdict(list)
             for w in watches:
-                for deal in self.deals_for(w, ads):
-                    try:
-                        await self.send_deal(w.chat_id, deal)
-                    except TelegramForbiddenError:
-                        log.warning("чат %s заблокировал бота", w.chat_id)
-                        break
+                chats[w.chat_id].append(w)
+            for chat_id, own in chats.items():
+                try:
+                    for w in own:
+                        for deal in self.deals_for(w, ads):
+                            await self.send_deal(chat_id, deal)
+                    for deal in self.auto_deals(chat_id, own, ads)[:AUTO_BATCH]:
+                        await self.send_deal(chat_id, deal, auto=True)
+                except TelegramForbiddenError:
+                    log.warning("чат %s заблокировал бота", chat_id)
 
     async def poll_forever(self) -> None:
         while True:
@@ -244,6 +265,19 @@ class App:
             await m.answer(f"Слежу за {len(watches)} брендами, скидка от {digits}%. "
                            "Несколько минут собираю цены, потом пришлю самое выгодное.")
             await self.start_all(m, watches)
+
+        @r.message(Command("auto"))
+        async def auto(m: Message, command: CommandObject):
+            arg = (command.args or "").strip(" -%").lower()
+            if arg in ("off", "выкл", "0"):
+                self.db.set_auto(m.chat.id, 0)
+                await m.answer("Выключил. Присылаю только то, что подходит под запросы.")
+            elif arg.isdigit() and 5 <= int(arg) <= 95:
+                self.db.set_auto(m.chat.id, int(arg))
+                await m.answer(f"Буду сам кидать всё, что на {int(arg)}% и больше дешевле похожих.")
+            else:
+                now = self.db.auto(m.chat.id)
+                await m.answer(f"Сейчас: {f'от {now}%' if now else 'выключено'}. Поменять: /auto 40 или /auto off")
 
         @r.message(Command("list"))
         async def list_(m: Message):

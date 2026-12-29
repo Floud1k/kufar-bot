@@ -17,6 +17,9 @@ HELP = """<b>Ищу брендовую одежду на Куфаре дешев
 от 80 до 250: цена в этих пределах
 Всё вместе: /add nike "air max 90" -красные размер 42 от 50 до 200
 
+/auto 40: сам кидаю всё, что увижу на 40% дешевле похожих, даже вне запросов
+/auto off: не кидать лишнего
+
 /all 50: следить сразу за всеми брендами, скидка от 50%
 /list: что отслеживаю, там же удаление
 /clear: удалить всё
@@ -49,9 +52,10 @@ def watch_text(w: Watch) -> str:
     return ", ".join(parts)
 
 
-def deal_text(d: Deal) -> str:
+def deal_text(d: Deal, auto: bool = False) -> str:
     ad = d.ad
-    lines = [f"<b>{escape(ad.subject[:150])}</b>", f"💰 <b>{money(ad.price)}</b>"]
+    lines = ["🔥 <b>Сам нашёл, хотя в запросы не входит</b>"] if auto else []
+    lines += [f"<b>{escape(ad.subject[:150])}</b>", f"💰 <b>{money(ad.price)}</b>"]
     if d.market:
         diff = (f"эта на {d.percent}% дешевле" if d.percent > 0 else
                 f"эта на {-d.percent}% дороже" if d.percent < 0 else "эта столько же")
