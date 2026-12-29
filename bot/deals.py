@@ -108,15 +108,22 @@ def is_shop(ad: Ad) -> bool:
     return ad.company or catalog.is_shop_text(f"{ad.subject} {ad.body}")
 
 
-def classify(ad: Ad) -> tuple[str, str] | None:
-    """(бренд, тип) для брендовой одежды, None для всего остального."""
-    if catalog.is_junk(ad.subject) or catalog.admits_fake(f"{ad.subject} {ad.body}"):
-        return None
+def explain(ad: Ad) -> tuple[str, str] | str:
+    """(бренд, тип) для брендовой одежды, иначе причина отказа."""
+    if catalog.is_junk(ad.subject):
+        return "не одежда или детское"
+    if catalog.admits_fake(f"{ad.subject} {ad.body}"):
+        return "продавец пишет, что не оригинал"
     brand = catalog.brand_of(ad.subject, ad.body)
     if not brand:
-        return None
-    kind = catalog.type_of(ad.subject) or catalog.type_of(ad.body)
-    return (brand, kind) if kind else None  # тип не опознан: скорее всего не одежда
+        return "непонятно, какой бренд"
+    kind = catalog.type_of(catalog.drop_tags(ad.subject)) or catalog.type_of(ad.body)
+    return (brand, kind) if kind else "не написано, что за вещь"
+
+
+def classify(ad: Ad) -> tuple[str, str] | None:
+    found = explain(ad)
+    return None if isinstance(found, str) else found
 
 
 def _stem(word: str) -> str:

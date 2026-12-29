@@ -485,3 +485,30 @@ def test_update_from_github(tmp_path, monkeypatch):
     for e in (urllib.error.HTTPError("u", 404, "x", {}, None), urllib.error.URLError("нет сети"), TimeoutError()):
         monkeypatch.setattr(update.urllib.request, "urlopen", fail(e))
         assert update.from_github(tmp) is None
+
+
+@pytest.mark.parametrize("subject,want", [  # живые заголовки с Куфара
+    ("Овершот stone island оригинал", ("Stone Island", "рубашка")),
+    ("Stone island микропуховик", ("Stone Island", "куртка")),
+    ("худи stone island off dye", ("Stone Island", "худи")),
+    ("adidas superstar (raf simons,stone island,bape,)", ("Adidas", "кроссовки")),
+    ("Nike Air force 1 experimental (dunk Stone island )", ("Nike", "кроссовки")),
+    ("Кепка (Stone Island)", ("Stone Island", "шапка")),
+    ("Stone Island cap", ("Stone Island", "шапка")),
+    ("MISSONI Cap (stone island, c.p. Company, MA.strum)", None),
+    ("Патчи Stone Island Junior", None),
+    ("Stone island junior ( c.p company, bape, gucci)", None),
+    ("stone island", None),
+])
+def test_real_titles(subject, want):
+    assert classify(ad(subject=subject)) == want
+
+
+async def test_selftest_output(monkeypatch, capsys):
+    from bot import selftest
+    fake = NS(search=AsyncMock(return_value=[ad(), ad(subject="stone island", category="8110"), ad(price=0)]),
+              item=AsyncMock(return_value=None))
+    monkeypatch.setattr(selftest, "Kufar", lambda http: fake)
+    await selftest.main("stone island")
+    out = capsys.readouterr().out
+    assert "подходит 1" in out and "не написано, что за вещь: 1" in out and "нет цены: 1" in out and "[8110]" in out

@@ -45,25 +45,27 @@ BRANDS: dict[str, list[str]] = {
     "Converse": ["конверс", "конверсы"],
 }
 
-# Тип вещи -> начала слов. Порядок важен: «джинсовая куртка» это куртка.
+# Тип вещи -> начала слов, со знаком $ слово целиком. Порядок важен: «джинсовая куртка» это куртка.
 TYPES: dict[str, list[str]] = {
     "кроссовки": ["кроссов", "кросовк", "кеды", "sneaker", "найки", "джорданы",
                   "air max", "air force", "dunk", "yeezy", "samba", "gazelle", "campus", "air jordan", "аир макс",
-                  "эир макс", "аир форс", "форсы", "данк", "самба"],
+                  "эир макс", "аир форс", "форсы", "данк", "самба",
+                  "superstar", "суперстар", "stan smith", "стен смит"],
     "ботинки": ["ботин", "сапог", "лофер", "туфл", "boots"],
     "шорты": ["шорт", "shorts"],
     "худи": ["худи", "толстов", "свитшот", "зип", "кофт", "олимпийк", "hoodie", "sweatshirt", "zip"],
-    "свитер": ["свитер", "джемпер", "кардиган", "пуловер", "лонгслив", "sweater", "longsleeve"],
+    "свитер": ["свитер", "джемпер", "кардиган", "пуловер", "лонгслив", "sweater", "longsleeve", "водолазк"],
     "куртка": ["куртк", "ветровк", "пухови", "бомбер", "парка", "парку", "анорак", "пальто", "жилет",
-               "жилетк", "джинсовк", "jacket", "parka", "vest", "windbreaker", "coat"],
+               "жилетк", "джинсовк", "jacket", "parka", "vest", "windbreaker", "coat", "микропухови", "безрукавк",
+               "дубленк", "плащ", "тренч", "софтшел", "softshell", "gilet", "puffer"],
     "джинсы": ["джинс", "jeans"],
-    "штаны": ["штан", "брюк", "джоггер", "карго", "pants", "joggers", "cargo"],
+    "штаны": ["штан", "брюк", "джоггер", "карго", "pants", "joggers", "cargo", "треник", "спортивки", "sweatpants"],
     "поло": ["поло"],
-    "футболка": ["футбол", "майк", "тишк", "t-shirt", "tshirt", "tee"],
-    "рубашка": ["рубаш", "shirt"],
+    "футболка": ["футбол", "майк", "тишк", "t-shirt", "tshirt", "t shirt", "tee$"],
+    "рубашка": ["рубаш", "shirt", "овершот", "оверширт", "overshirt"],
     "костюм": ["костюм", "tracksuit"],
     "платье": ["плать", "юбк", "dress"],
-    "шапка": ["шапк", "кепк", "бейсбол", "панам", "beanie", "snapback"],
+    "шапка": ["шапк", "кепк", "бейсбол", "панам", "beanie", "snapback", "cap$", "hat$"],
     "сумка": ["сумк", "рюкзак", "мессенджер", "барсетк", "bag", "backpack"],
 }
 
@@ -85,7 +87,7 @@ SAME: list[list[str]] = [
     ["кардиган", "cardigan"],
     ["ветровк", "windbreaker"],
     ["анорак", "anorak"],
-    ["пухови", "puffer", "down jacket"],
+    ["пухови", "микропухови", "puffer", "down jacket"],
     ["бомбер", "bomber"],
     ["парка", "парку", "parka"],
     ["пальто", "coat"],
@@ -103,6 +105,9 @@ SAME: list[list[str]] = [
     ["лофер", "loafer"],
     ["туфл"],
     ["юбк", "skirt"],
+    ["овершот", "оверширт", "overshirt"],
+    ["superstar", "суперстар"],
+    ["stan smith", "стен смит"],
 ]
 
 # Продавец сам признаёт, что это не оригинал.
@@ -117,7 +122,7 @@ _NOT_FAKE = re.compile(r"\b(?:не|ни|без)\s+(?:реплик\w*|копи\w*
 _JUNK = re.compile(
     r"\bчех[оле]|\bкейс\b|айфон|iphone|телефон|\bчасы\b|парфюм|духи|туалетн\w* вод|\bочки\b|игрушк|"
     r"наклейк|постер|\bавто|дизельн|двигател|\bшин[ыа]\b|ноутбук|велосипед|\bмяч|\bкоробк|шнурк|стельк|"
-    r"\bдетск|для мальчик|для девоч|подростк|малыш|\bна рост\b|"
+    r"^(?:патч|нашивк)|\bjunior\b|\bkids\b|\bдетск|для мальчик|для девоч|подростк|малыш|\bна рост\b|"
     r"\b(?:куплю|ищу|ремонт|пошив|реставрац|оптом)",
     re.I,
 )
@@ -144,18 +149,32 @@ def _brand_re(names: list[str]) -> re.Pattern:
 
 
 _BRAND_RE = {b: _brand_re([b, *aliases]) for b, aliases in BRANDS.items()}
-_TYPE_RE = {t: re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, s)) + ")") for t, s in TYPES.items()}
+_TYPE_RE = {t: re.compile(r"(?<!\w)(?:" + "|".join(
+    re.escape(x[:-1]) + r"(?!\w)" if x.endswith("$") else re.escape(x) for x in s) + ")") for t, s in TYPES.items()}
 
 
 def find_brands(text: str) -> list[str]:
+    """Бренды в порядке появления в тексте."""
     t = norm(text)
-    return [b for b, rx in _BRAND_RE.items() if rx.search(t)]
+    found = [(m.start(), b) for b, rx in _BRAND_RE.items() if (m := rx.search(t))]
+    return [b for _, b in sorted(found)]
+
+
+def drop_tags(subject: str) -> str:
+    """«adidas superstar (raf simons, stone island)» -> «adidas superstar».
+    Скобки с брендами это приманка для поиска, если бренд уже назван или их там несколько."""
+    outside = re.sub(r"\([^)]*\)?", " ", subject)
+    for part in re.findall(r"\([^)]*\)?", subject):
+        n = len(find_brands(part))
+        if n and (n > 1 or "," in part or find_brands(outside)):
+            subject = subject.replace(part, " ")
+    return subject
 
 
 def brand_of(subject: str, body: str = "") -> str | None:
     """Бренд берём из заголовка. Из описания только если он там один:
     иначе это обычно спам тегами «nike adidas puma»."""
-    found = find_brands(subject)
+    found = find_brands(drop_tags(subject))
     if found:
         return "Jordan" if "Jordan" in found else found[0]
     found = find_brands(body)
