@@ -26,14 +26,15 @@ CREATE TABLE IF NOT EXISTS only_new(chat_id INTEGER PRIMARY KEY, since INTEGER N
 CREATE TABLE IF NOT EXISTS prefs(chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(chat_id, key));
 CREATE TABLE IF NOT EXISTS finds(
   chat_id INTEGER, ad_id INTEGER, brand TEXT, kind TEXT, price INTEGER, percent INTEGER, profit INTEGER,
-  text TEXT, url TEXT, ebay TEXT, images TEXT, added INTEGER,
+  text TEXT, url TEXT, ebay TEXT, images TEXT, added INTEGER, listed INTEGER DEFAULT 0,
   seen INTEGER DEFAULT 0, liked INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, PRIMARY KEY(chat_id, ad_id));
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
+NEW_AGE = 86400  # «новое»: выложено на Куфар не больше суток назад
 FIND_DAYS = 14  # сколько находка живёт в ленте, избранное не удаляется
 FILTERS = {"price": 0, "percent": 0, "profit": 0, "sort": "new", "brand": "", "kind": "", "liked": 0}
-_ORDER = {"new": "added DESC, ad_id DESC", "percent": "percent DESC", "profit": "profit DESC", "price": "price"}
+_ORDER = {"new": "listed DESC", "percent": "percent DESC", "profit": "profit DESC", "price": "price"}
 AUTO_DEFAULT = 40  # с какой выгоды присылать находки вне запросов
 
 
@@ -49,6 +50,11 @@ class DB:
         if "first_seen" not in [r[1] for r in self.c.execute("PRAGMA table_info(ads)")]:
             self.c.execute("ALTER TABLE ads ADD COLUMN first_seen INTEGER")
             self.c.execute("UPDATE ads SET first_seen=seen_at")
+        if "listed" not in [r[1] for r in self.c.execute("PRAGMA table_info(finds)")]:
+            self.c.execute("ALTER TABLE finds ADD COLUMN listed INTEGER DEFAULT 0")
+            for (ad_id,) in self.c.execute("SELECT DISTINCT ad_id FROM finds").fetchall():
+                if ad := self.ad(ad_id):
+                    self.c.execute("UPDATE finds SET listed=? WHERE ad_id=?", (self.listed_at(ad), ad_id))
         self.c.execute("CREATE INDEX IF NOT EXISTS ads_seller ON ads(seller)")
 
     def add_watch(self, chat_id: int, query: str, max_price: int | None, discount: int | None,
@@ -135,13 +141,15 @@ class DB:
     def set_filters(self, chat_id: int, f: dict) -> None:
         self.set_pref(chat_id, "filters", json.dumps(f, ensure_ascii=False))
 
-    def add_find(self, chat_id: int, ad_id: int, *, brand, kind, price, percent, profit, text, url, ebay, images) -> None:
+    def add_find(self, chat_id: int, ad_id: int, *, brand, kind, price, percent, profit, text, url, ebay, images,
+                 listed=0) -> None:
         self.c.execute(
-            "INSERT INTO finds(chat_id,ad_id,brand,kind,price,percent,profit,text,url,ebay,images,added) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,ad_id) DO UPDATE SET price=excluded.price,"
+            "INSERT INTO finds(chat_id,ad_id,brand,kind,price,percent,profit,text,url,ebay,images,added,listed) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,ad_id) DO UPDATE SET price=excluded.price,"
             "percent=excluded.percent,profit=excluded.profit,text=excluded.text,images=excluded.images,"
             "added=excluded.added,seen=0",
-            (chat_id, ad_id, brand, kind, price, percent, profit, text, url, ebay, json.dumps(images), int(time.time())))
+            (chat_id, ad_id, brand, kind, price, percent, profit, text, url, ebay, json.dumps(images),
+             int(time.time()), listed))
 
     def find_ids(self, chat_id: int, f: dict) -> list[int]:
         sql, args = "SELECT ad_id FROM finds WHERE chat_id=? AND hidden=0", [chat_id]
@@ -150,24 +158,31 @@ class DB:
             if f[key]:
                 sql += f" AND {cond}"
                 args.append(f[key])
+        if f["sort"] == "new" and not f["liked"]:
+            sql += " AND listed>=?"
+            args.append(int(time.time()) - NEW_AGE)
         return [r[0] for r in self.c.execute(f"{sql} ORDER BY {_ORDER[f['sort']]}, ad_id DESC", args)]
 
     def find(self, chat_id: int, ad_id: int) -> dict:
-        row = self.c.execute("SELECT text,url,ebay,images,seen,liked FROM finds WHERE chat_id=? AND ad_id=?",
+        row = self.c.execute("SELECT text,url,ebay,images,seen,liked,listed FROM finds WHERE chat_id=? AND ad_id=?",
                              (chat_id, ad_id)).fetchone()
-        return dict(zip(("text", "url", "ebay", "images", "seen", "liked"), (*row[:3], json.loads(row[3]), *row[4:])))
+        return dict(zip(("text", "url", "ebay", "images", "seen", "liked", "listed"), (*row[:3], json.loads(row[3]), *row[4:])))
 
     def find_counts(self, chat_id: int, key: str) -> dict[str, int]:
         assert key in ("brand", "kind")
         return dict(self.c.execute(f"SELECT {key}, COUNT(*) FROM finds WHERE chat_id=? AND hidden=0 GROUP BY {key}",
                                    (chat_id,)))
 
+    def has_find(self, chat_id: int, ad_id: int) -> bool:
+        return self.c.execute("SELECT 1 FROM finds WHERE chat_id=? AND ad_id=?", (chat_id, ad_id)).fetchone() is not None
+
     def has_finds(self, chat_id: int) -> bool:
         return self.c.execute("SELECT 1 FROM finds WHERE chat_id=? AND hidden=0 LIMIT 1", (chat_id,)).fetchone() is not None
 
     def unseen(self, chat_id: int) -> int:
-        return self.c.execute("SELECT COUNT(*) FROM finds WHERE chat_id=? AND hidden=0 AND seen=0",
-                              (chat_id,)).fetchone()[0]
+        """Сколько непросмотренных, выложенных за последние сутки."""
+        return self.c.execute("SELECT COUNT(*) FROM finds WHERE chat_id=? AND hidden=0 AND seen=0 AND listed>=?",
+                              (chat_id, int(time.time()) - NEW_AGE)).fetchone()[0]
 
     def mark_seen(self, chat_id: int, ad_id: int) -> None:
         self.c.execute("UPDATE finds SET seen=1 WHERE chat_id=? AND ad_id=?", (chat_id, ad_id))
@@ -183,6 +198,14 @@ class DB:
     def sent_ads(self, chat_id: int) -> list[Ad]:
         return [Ad(**json.loads(r[0])) for r in self.c.execute(
             "SELECT a.data FROM sent s JOIN ads a ON a.id=s.ad_id WHERE s.chat_id=?", (chat_id,)).fetchall()]
+
+    def listed_at(self, ad: Ad) -> int:
+        """Когда выложено. Поднятое старое получает новую дату, поэтому берём и то, когда бот увидел его впервые."""
+        t = listed_time(ad)
+        if not t:
+            return 0
+        row = self.c.execute("SELECT first_seen FROM ads WHERE id=?", (ad.id,)).fetchone()
+        return min(int(t.timestamp()), row[0]) if row and row[0] else int(t.timestamp())
 
     def save_ad(self, ad: Ad) -> None:
         brand, kind = classify(ad) or (None, None)

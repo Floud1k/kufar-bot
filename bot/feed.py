@@ -9,16 +9,17 @@ from html import escape
 
 import aiohttp
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            InputMediaPhoto, KeyboardButton, Message, ReplyKeyboardMarkup)
 
 from . import catalog, views
+from .db import NEW_AGE
 from .deals import Deal
 
 log = logging.getLogger("feed")
-NOTICE_GAP = 120  # не чаще одного уведомления в две минуты
+NOTICE_ITEMS = 10  # сколько вещей перечислять в одном уведомлении
 BTN_FEED, BTN_LIST = "🛍 Лента", "📋 Мои запросы"
 MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_FEED), KeyboardButton(text=BTN_LIST)]],
                            resize_keyboard=True, is_persistent=True)
@@ -26,7 +27,7 @@ MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_FEED), KeyboardBut
 PRICES = [3000, 5000, 10000, 20000, 50000, 0]
 PERCENTS = [0, 30, 40, 50, 70]
 PROFITS = [0, 2000, 5000, 10000, 20000]
-SORTS = {"new": "🕒 Новые", "percent": "🔥 Выгода", "profit": "📈 Навар", "price": "💰 Дешёвые"}
+SORTS = {"new": "🕒 Новые, до суток", "percent": "🔥 Выгода", "profit": "📈 Навар", "price": "💰 Дешёвые"}
 BRANDS = list(catalog.BRANDS)
 KINDS = [*catalog.TYPES, *sorted(catalog.VAGUE)]
 
@@ -43,6 +44,19 @@ def _blank_png(w: int = 640, h: int = 480) -> bytes:
 BLANK = _blank_png()
 
 
+def age_text(listed: int) -> str:
+    if not listed:
+        return ""
+    minutes = max(0, int(time.time() - listed) // 60)
+    if minutes < 60:
+        ago = f"{minutes} мин."
+    elif minutes < 24 * 60:
+        ago = f"{minutes // 60} ч."
+    else:
+        ago = f"{minutes // (24 * 60)} дн."
+    return f"🕒 Выложено {ago} назад\n"
+
+
 def btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=f"f:{data}")
 
@@ -50,8 +64,7 @@ def btn(text: str, data: str) -> InlineKeyboardButton:
 class Feed:
     def __init__(self, app):
         self.app, self.db = app, app.db
-        self.notices: dict[int, tuple[float, int]] = {}  # чат -> (когда, id сообщения)
-        self.pending: set[int] = set()
+        self.pending: dict[int, dict[int, Deal]] = {}  # о чём ещё не уведомили: чат -> вещи
         self.router = Router()
         self._routes()
 
@@ -61,39 +74,58 @@ class Feed:
         profit = deal.resale.normal - deal.haggle.expected if deal.resale else None
         self.db.add_find(chat_id, deal.ad.id, brand=deal.brand, kind=deal.kind, price=deal.ad.price,
                          percent=deal.percent, profit=profit, text=views.deal_text(deal, header),
-                         url=deal.ad.url, ebay=views.ebay_url(deal), images=deal.ad.images)
-        self.pending.add(chat_id)
+                         url=deal.ad.url, ebay=views.ebay_url(deal), images=deal.ad.images, listed=self.db.listed_at(deal.ad))
+        self.pending.setdefault(chat_id, {})[deal.ad.id] = deal
 
-    async def notify(self, chat_id: int, force: bool = False) -> None:
-        """Одно сообщение «новых находок: N»: прошлое удаляем, чтобы чат не засорялся."""
-        at, old = self.notices.get(chat_id, (0.0, 0))
-        if chat_id not in self.pending or (not force and time.time() - at < NOTICE_GAP):
+    async def notify(self, chat_id: int) -> None:
+        """Уведомление о каждой новой вещи: одна отдельно, несколько сразу одним списком."""
+        deals = [d for d in self.pending.pop(chat_id, {}).values()
+                 if self.db.listed_at(d.ad) >= time.time() - NEW_AGE]
+        if not deals:
             return
-        self.pending.discard(chat_id)
-        n = self.db.unseen(chat_id)
-        if not n:
-            return
-        if old:
-            with suppress(TelegramBadRequest):
-                await self.app.bot.delete_message(chat_id, old)
-        kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🛍 Смотреть", "open")]])
-        m = await self.app.bot.send_message(chat_id, f"🆕 Новых находок: {n}", reply_markup=kb)
-        self.notices[chat_id] = (time.time(), m.message_id)
+        deals.sort(key=lambda d: -(d.percent or 0))
+
+        def line(d: Deal) -> str:
+            cheaper = f", на {d.percent}% дешевле похожих" if (d.percent or 0) > 0 else ""
+            return (f"<b>{views.money(d.ad.price)}</b>{cheaper}\n"
+                    f'<a href="{escape(d.ad.url)}">{escape(d.ad.subject[:100])}</a>')
+
+        if len(deals) == 1:
+            text, open_data = f"🔔 Новая шмотка\n{line(deals[0])}", f"item:{deals[0].ad.id}"
+        else:
+            text = f"🔔 Новых шмоток: {len(deals)}\n\n" + "\n\n".join(map(line, deals[:NOTICE_ITEMS]))
+            if len(deals) > NOTICE_ITEMS:
+                text += f"\n\nИ ещё {len(deals) - NOTICE_ITEMS} в ленте"
+            open_data = "open"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🛍 Смотреть", open_data)]])
+        for _ in range(3):
+            try:
+                await self.app.bot.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+                return
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
 
     # --- карточка ---
 
-    def _card(self, chat_id: int, ad_id: int | None, image: int = 0):
+    def _card(self, chat_id: int, ad_id: int | None, image: int = 0, force: bool = False):
         """(картинка, подпись, кнопки) для вещи ad_id или первой подходящей."""
         ids = self.db.find_ids(chat_id, self.db.filters(chat_id))
+        if force and ad_id not in ids and self.db.has_find(chat_id, ad_id):
+            ids.insert(0, ad_id)  # открыли из уведомления: показываем, даже если фильтр её прячет
         if not ids:
-            return None, "Под эти фильтры ничего нет.\nОслабь их или подожди новых находок.", InlineKeyboardMarkup(
-                inline_keyboard=[[btn("⚙️ Фильтры", "menu"), btn("♻️ Сбросить", "reset")]])
+            new = self.db.filters(chat_id)["sort"] == "new"
+            text = ("За последние сутки под эти фильтры ничего не выложили.\nПосмотреть и то, что старше: кнопка ниже."
+                    if new else "Под эти фильтры ничего нет.\nОслабь их или подожди новых находок.")
+            older = [[btn("🔥 Показать старше суток", "older")]] if new else []
+            return None, text, InlineKeyboardMarkup(
+                inline_keyboard=[*older, [btn("⚙️ Фильтры", "menu"), btn("♻️ Сбросить", "reset")]])
         pos = ids.index(ad_id) if ad_id in ids else 0
         ad_id = ids[pos]
         f = self.db.find(chat_id, ad_id)
         images = f["images"]
         image = image % len(images) if images else 0
-        caption = ("🆕 " if not f["seen"] else "") + f["text"]
+        is_new = not f["seen"] and f["listed"] >= time.time() - NEW_AGE
+        caption = ("🆕 " if is_new else "") + age_text(f["listed"]) + f["text"]
         self.db.mark_seen(chat_id, ad_id)
         actions = [btn("💔 Убрать" if f["liked"] else "❤️ В избранное", f"like:{ad_id}"), btn("🗑 Скрыть", f"hide:{ad_id}")]
         extra = [btn("⚙️ Фильтры", "menu")]
@@ -115,13 +147,13 @@ class Feed:
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return BufferedInputFile(BLANK, "blank.png")
 
-    async def open(self, chat_id: int) -> None:
+    async def open(self, chat_id: int, ad_id: int | None = None) -> None:
         if not self.db.has_finds(chat_id):
             await self.app.bot.send_message(
                 chat_id, "Лента пока пустая. Добавь запрос, например /add nike до 50, или все бренды: /all 40",
                 reply_markup=MENU)
             return
-        url, caption, kb = self._card(chat_id, None)
+        url, caption, kb = self._card(chat_id, ad_id, force=ad_id is not None)
         try:
             await self.app.bot.send_photo(chat_id, url or BufferedInputFile(BLANK, "blank.png"), caption=caption,
                                           reply_markup=kb)
@@ -159,7 +191,8 @@ class Feed:
 
         rub = lambda k: str(k // 100)  # noqa: E731
         text = (f"⚙️ <b>Фильтры</b>, подходит: {n}\n\n"
-                "1 ряд: цена до, BYN\n2 ряд: выгода от, %\n3 ряд: навар от, BYN\n\n"
+                "1 ряд: цена до, BYN\n2 ряд: выгода от, %\n3 ряд: навар от, BYN\n"
+                "«Новые» показывает только выложенное за сутки, остальные кнопки всё подряд\n\n"
                 f"Бренд: {escape(f['brand'] or 'все')}\nВещь: {f['kind'] or 'все'}")
         await self._edit_menu(m, text, [
             row("price", PRICES, lambda o: rub(o) if o else "любая"),
@@ -203,12 +236,9 @@ class Feed:
             m, chat = c.message, c.message.chat.id
             action, *args = c.data.split(":")[1:]
             note = None
-            if action == "open":
-                self.notices.pop(chat, None)
+            if action in ("open", "item"):
                 await c.answer()
-                await self.open(chat)
-                with suppress(TelegramBadRequest):
-                    await self.app.bot.delete_message(chat, m.message_id)
+                await self.open(chat, int(args[0]) if args else None)
                 return
             if action == "go":
                 await self.show(m, int(args[0]))
@@ -235,6 +265,9 @@ class Feed:
             elif action == "reset":
                 self.db.set_filters(chat, {})
                 await self.menu(m)
+            elif action == "older":
+                self._set(chat, "sort", "percent")
+                await self.show(m, None)
             elif action == "done":
                 await self.show(m, None)
             with suppress(TelegramBadRequest):

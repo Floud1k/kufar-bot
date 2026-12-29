@@ -160,7 +160,7 @@ class App:
                 found = classify(ad)
                 if found and (deal := evaluate(Watch(0, chat_id, "", None, None), ad, self.db.comps(*found))):
                     self.feed.add(chat_id, deal, "")
-            self.feed.pending.discard(chat_id)
+            self.feed.pending.pop(chat_id, None)
 
     async def send_deal(self, chat_id: int, deal: Deal, header: str = "") -> None:
         buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
@@ -203,7 +203,7 @@ class App:
         await self.deliver(watch.chat_id, deals, FIRST_BATCH)
         autos = self.auto_deals(watch.chat_id, [watch], everything)
         await self.deliver(watch.chat_id, autos, AUTO_BATCH, views.AUTO_HEADER)
-        await self.feed.notify(watch.chat_id, force=True)
+        await self.feed.notify(watch.chat_id)
         return len(deals)
 
     async def poll_once(self) -> None:
@@ -343,7 +343,7 @@ class App:
                 await m.answer(f"{e}. Отслеживание сохранено, продолжу сам.")
                 return
             if n and self.in_feed(m.chat.id):
-                await m.answer(f"Подходит {n}, всё в ленте. Новые буду добавлять туда же.")
+                await m.answer(f"Подходит {n}, всё в ленте. Выложено за сутки, не смотрел: {self.db.unseen(m.chat.id)}.")
             elif n > FIRST_BATCH:
                 await m.answer(f"Подходит {n}, прислал {FIRST_BATCH} лучших. Дальше буду слать только новые.")
             elif n == 0:
@@ -482,7 +482,7 @@ class App:
         await self.deliver(m.chat.id, best, 10)
         text = (f"Готово. Нашёл {len(best)}, всё в ленте." if self.in_feed(m.chat.id) else
                 f"Готово. Нашёл {len(best)}, прислал лучшие {min(10, len(best))}. Дальше только новые.")
-        await self.feed.notify(m.chat.id, force=True)
+        await self.feed.notify(m.chat.id)
         await m.answer(text + (f"\nКуфар не ответил по {failed} брендам, доберу позже." if failed else ""))
 
 

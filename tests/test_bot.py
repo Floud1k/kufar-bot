@@ -31,6 +31,11 @@ def comps(*prices, subject="Худи Stone Island", condition=""):
     return [Comp(1000 + i, subject, condition, p) for i, p in enumerate(prices)]
 
 
+def ago(hours):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def ad(id=1, subject="Худи Stone Island", price=10000, body="", **k):
     return Ad(id=id, subject=subject, body=body, price=price, url=f"https://www.kufar.by/item/{id}", **k)
 
@@ -742,13 +747,14 @@ async def test_feed(tmp_path):
 
     pics = ["https://x/1.jpg", "https://x/2.jpg"]
     ads = [ad(id=i, price=20000) for i in range(1, 12)] + [
-        ad(id=50, price=4000, images=pics), ad(id=51, price=9000, images=pics), ad(id=52, price=6000)]
+        ad(id=50, price=4000, images=pics, listed_at=ago(1)), ad(id=51, price=9000, images=pics, listed_at=ago(2)),
+        ad(id=52, price=6000, listed_at=ago(3))]
     app, bot, _ = make_app(tmp_path, ads, push=False)
     app.db.add_watch(5, "stone island", 10000, None)
     await app.poll_once()
     await app.poll_once()
     assert bot.send_message.await_count == 1 and bot.send_photo.await_count == 0  # одно уведомление вместо трёх карточек
-    assert "Новых находок: 3" in bot.send_message.call_args.args[1]
+    assert "Новых шмоток: 3" in bot.send_message.call_args.args[1]
     dp = Dispatcher()
     dp.include_router(app.router)
     user = User(id=5, is_bot=False, first_name="x")
@@ -794,7 +800,7 @@ async def test_feed(tmp_path):
     assert "Stone Island (3)" in [b.text for b in kb(bot.edit_message_caption.call_args)]
     await press(f"f:set:kind:{list(catalog.TYPES).index('шапка')}")
     await press("f:done")
-    assert "ничего нет" in edited().args[0].caption
+    assert "ничего не выложили" in edited().args[0].caption
     await press("f:reset")
     # второе фото, избранное, скрыть
     await press("f:img:50:1")
@@ -817,7 +823,7 @@ async def test_feed(tmp_path):
 def test_feed_backfill_and_blank(tmp_path):
     from bot.feed import BLANK
     app, _, _ = make_app(tmp_path, [], push=False)
-    a = ad(id=1, price=5000)
+    a = ad(id=1, price=5000, listed_at=ago(1))
     app.db.save_ad(a); app.db.mark_sent(5, a)
     app.backfill(); app.backfill()
     assert app.db.find_ids(5, app.db.filters(5)) == [1] and not app.feed.pending
@@ -833,3 +839,64 @@ def test_longest_card_fits_caption():
                                                  "бренд с ошибкой", "бренд только в описании", "модель не указана"]))
     visible = len(re.sub(r"<[^>]+>", "", text))
     assert visible < 1000, visible
+
+
+async def test_new_means_posted_within_a_day(tmp_path):
+    from bot.feed import age_text
+    ads = [ad(id=1, price=4000, listed_at=ago(2)), ad(id=2, price=3000, listed_at=ago(30)),
+           ad(id=3, price=4500, listed_at=ago(20)), ad(id=4, price=4000), ad(id=5, price=4000, listed_at=ago(0))]
+    app, bot, _ = make_app(tmp_path, ads, push=False)
+    app.db.save_ad(ads[4])
+    app.db.c.execute("UPDATE ads SET first_seen=first_seen-3*86400")  # пятое старое, но его подняли
+    app.db.add_watch(5, "stone island", 5000, None)
+    await app.poll_once()
+    f = app.db.filters(5)
+    assert app.db.find_ids(5, f) == [1, 3]              # свежие, сначала самое новое
+    assert "Новых шмоток: 2" in bot.send_message.call_args.args[1]
+    assert len(app.db.find_ids(5, {**f, "sort": "price"})) == 5
+    app.db.toggle_like(5, 2)
+    assert app.db.find_ids(5, {**f, "liked": 1}) == [2]  # избранное видно любое
+    import time
+    assert "2 ч." in age_text(int(time.time()) - 7300) and "3 дн." in age_text(int(time.time()) - 3 * 86400 - 60)
+
+
+def test_v16_finds_table_gets_dates(tmp_path):
+    import sqlite3
+    p = str(tmp_path / "v16.db")
+    db = DB(p)
+    a = ad(id=1, listed_at=ago(5))
+    db.save_ad(a)
+    db.c.execute("UPDATE ads SET first_seen=NULL")
+    db.c.execute("ALTER TABLE finds DROP COLUMN listed")
+    db.c.execute("INSERT INTO finds(chat_id,ad_id,price,text,url,ebay,images,added) VALUES(5,1,1,'','','','[]',1)")
+    db.c.close()
+    db = DB(p)
+    assert db.find_ids(5, db.filters(5)) == [1]
+
+
+async def test_notify_each_new_item(tmp_path):
+    from aiogram.exceptions import TelegramRetryAfter
+
+    first = ad(id=1, subject="Худи Stone Island <b>", price=4000, listed_at=ago(1))
+    app, bot, client = make_app(tmp_path, [first], push=False)
+    app.db.add_watch(5, "stone island", 5000, None)
+    await app.poll_once()
+    text = bot.send_message.call_args.args[1]
+    assert "Новая шмотка" in text and "40 BYN" in text and "/item/1\"" in text and "&lt;b&gt;" in text
+    button = bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert button.callback_data == "f:item:1"
+    await app.poll_once()
+    assert bot.send_message.await_count == 1                      # второй раз о той же не пишем
+    client.search.return_value = [ad(id=2, price=3000, listed_at=ago(50))]
+    await app.poll_once()
+    assert bot.send_message.await_count == 1                      # старше суток: в ленту без уведомления
+    assert app.db.has_find(5, 2)
+    client.search.return_value = [ad(id=i, price=4000, listed_at=ago(1)) for i in range(10, 25)]
+    bot.send_message.side_effect = [TelegramRetryAfter(None, "x", 0), None]
+    await app.poll_once()
+    text = bot.send_message.call_args.args[1]
+    assert "Новых шмоток: 15" in text and "И ещё 5" in text and len(text) < 4096
+    # из уведомления открывается именно эта вещь, даже если фильтр её прячет
+    app.db.set_filters(5, {"price": 100})
+    await app.feed.open(5, 1)
+    assert "Stone Island &lt;b&gt;" in bot.send_photo.call_args.kwargs["caption"]
