@@ -23,9 +23,17 @@ CREATE TABLE IF NOT EXISTS auto(chat_id INTEGER PRIMARY KEY, percent INTEGER NOT
 CREATE TABLE IF NOT EXISTS show_fakes(chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS no_luck(chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS only_new(chat_id INTEGER PRIMARY KEY, since INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS prefs(chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(chat_id, key));
+CREATE TABLE IF NOT EXISTS finds(
+  chat_id INTEGER, ad_id INTEGER, brand TEXT, kind TEXT, price INTEGER, percent INTEGER, profit INTEGER,
+  text TEXT, url TEXT, ebay TEXT, images TEXT, added INTEGER,
+  seen INTEGER DEFAULT 0, liked INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, PRIMARY KEY(chat_id, ad_id));
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
+FIND_DAYS = 14  # сколько находка живёт в ленте, избранное не удаляется
+FILTERS = {"price": 0, "percent": 0, "profit": 0, "sort": "new", "brand": "", "kind": "", "liked": 0}
+_ORDER = {"new": "added DESC, ad_id DESC", "percent": "percent DESC", "profit": "profit DESC", "price": "price"}
 AUTO_DEFAULT = 40  # с какой выгоды присылать находки вне запросов
 
 
@@ -112,6 +120,70 @@ class DB:
         row = self.c.execute("SELECT first_seen FROM ads WHERE id=?", (ad.id,)).fetchone()
         return bool(listed and listed.timestamp() >= since and (not row or (row[0] or 0) >= since))
 
+    # --- лента ---
+
+    def pref(self, chat_id: int, key: str, default: str = "") -> str:
+        row = self.c.execute("SELECT value FROM prefs WHERE chat_id=? AND key=?", (chat_id, key)).fetchone()
+        return row[0] if row else default
+
+    def set_pref(self, chat_id: int, key: str, value: str) -> None:
+        self.c.execute("INSERT OR REPLACE INTO prefs VALUES(?,?,?)", (chat_id, key, value))
+
+    def filters(self, chat_id: int) -> dict:
+        return {**FILTERS, **json.loads(self.pref(chat_id, "filters", "{}"))}
+
+    def set_filters(self, chat_id: int, f: dict) -> None:
+        self.set_pref(chat_id, "filters", json.dumps(f, ensure_ascii=False))
+
+    def add_find(self, chat_id: int, ad_id: int, *, brand, kind, price, percent, profit, text, url, ebay, images) -> None:
+        self.c.execute(
+            "INSERT INTO finds(chat_id,ad_id,brand,kind,price,percent,profit,text,url,ebay,images,added) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,ad_id) DO UPDATE SET price=excluded.price,"
+            "percent=excluded.percent,profit=excluded.profit,text=excluded.text,images=excluded.images,"
+            "added=excluded.added,seen=0",
+            (chat_id, ad_id, brand, kind, price, percent, profit, text, url, ebay, json.dumps(images), int(time.time())))
+
+    def find_ids(self, chat_id: int, f: dict) -> list[int]:
+        sql, args = "SELECT ad_id FROM finds WHERE chat_id=? AND hidden=0", [chat_id]
+        for key, cond in (("price", "price<=?"), ("percent", "percent>=?"), ("profit", "profit>=?"),
+                          ("brand", "brand=?"), ("kind", "kind=?"), ("liked", "liked=?")):
+            if f[key]:
+                sql += f" AND {cond}"
+                args.append(f[key])
+        return [r[0] for r in self.c.execute(f"{sql} ORDER BY {_ORDER[f['sort']]}, ad_id DESC", args)]
+
+    def find(self, chat_id: int, ad_id: int) -> dict:
+        row = self.c.execute("SELECT text,url,ebay,images,seen,liked FROM finds WHERE chat_id=? AND ad_id=?",
+                             (chat_id, ad_id)).fetchone()
+        return dict(zip(("text", "url", "ebay", "images", "seen", "liked"), (*row[:3], json.loads(row[3]), *row[4:])))
+
+    def find_counts(self, chat_id: int, key: str) -> dict[str, int]:
+        assert key in ("brand", "kind")
+        return dict(self.c.execute(f"SELECT {key}, COUNT(*) FROM finds WHERE chat_id=? AND hidden=0 GROUP BY {key}",
+                                   (chat_id,)))
+
+    def has_finds(self, chat_id: int) -> bool:
+        return self.c.execute("SELECT 1 FROM finds WHERE chat_id=? AND hidden=0 LIMIT 1", (chat_id,)).fetchone() is not None
+
+    def unseen(self, chat_id: int) -> int:
+        return self.c.execute("SELECT COUNT(*) FROM finds WHERE chat_id=? AND hidden=0 AND seen=0",
+                              (chat_id,)).fetchone()[0]
+
+    def mark_seen(self, chat_id: int, ad_id: int) -> None:
+        self.c.execute("UPDATE finds SET seen=1 WHERE chat_id=? AND ad_id=?", (chat_id, ad_id))
+
+    def toggle_like(self, chat_id: int, ad_id: int) -> bool:
+        self.c.execute("UPDATE finds SET liked=1-liked WHERE chat_id=? AND ad_id=?", (chat_id, ad_id))
+        row = self.c.execute("SELECT liked FROM finds WHERE chat_id=? AND ad_id=?", (chat_id, ad_id)).fetchone()
+        return bool(row and row[0])
+
+    def hide_find(self, chat_id: int, ad_id: int) -> None:
+        self.c.execute("UPDATE finds SET hidden=1 WHERE chat_id=? AND ad_id=?", (chat_id, ad_id))
+
+    def sent_ads(self, chat_id: int) -> list[Ad]:
+        return [Ad(**json.loads(r[0])) for r in self.c.execute(
+            "SELECT a.data FROM sent s JOIN ads a ON a.id=s.ad_id WHERE s.chat_id=?", (chat_id,)).fetchall()]
+
     def save_ad(self, ad: Ad) -> None:
         brand, kind = classify(ad) or (None, None)
         self.c.execute(
@@ -148,4 +220,5 @@ class DB:
         self.c.execute("INSERT INTO checks VALUES(?,?)", (user_id, int(time.time())))
 
     def cleanup(self) -> None:
+        self.c.execute("DELETE FROM finds WHERE liked=0 AND added<?", (int(time.time()) - FIND_DAYS * 86400,))
         self.c.execute("DELETE FROM ads WHERE seen_at<?", (int(time.time()) - MARKET_DAYS * 86400,))

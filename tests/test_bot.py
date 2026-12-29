@@ -188,11 +188,14 @@ async def test_request_shape_real_sdk():
     assert b["output_config"]["effort"] == "medium" and b["output_config"]["format"]["type"] == "json_schema"
 
 
-def make_app(tmp_path, ads):
-    bot = NS(send_photo=AsyncMock(), send_message=AsyncMock())
+def make_app(tmp_path, ads, push=True):
+    bot = AsyncMock()
     client = NS(search=AsyncMock(return_value=ads), item=AsyncMock(return_value=None), image=AsyncMock(return_value=JPG))
     cfg = Config("t", frozenset({5}), True, 60, 1, "")
-    return App(cfg, bot, DB(str(tmp_path / "t.db")), client, LegitChecker(fake_claude())), bot, client
+    app = App(cfg, bot, DB(str(tmp_path / "t.db")), client, LegitChecker(fake_claude()))
+    if push:
+        app.db.set_pref(5, "push", "on")
+    return app, bot, client
 
 
 async def test_poll_sends_once_then_on_price_drop(tmp_path):
@@ -289,6 +292,7 @@ async def test_commands_through_dispatcher(tmp_path):
     assert "Готово" in await feed(message=msg("/all 50"))
     assert "от 40%" in await feed(message=msg("/auto"))
     assert "30%" in await feed(message=msg("/auto 30"))
+    assert "отдельно" in await feed(message=msg("/push on"))
     assert "с этой минуты" in await feed(message=msg("/new"))
     assert "Выключил" in await feed(message=msg("/new off"))
     assert "Выключено" in await feed(message=msg("/luck off"))
@@ -297,6 +301,8 @@ async def test_commands_through_dispatcher(tmp_path):
     assert "Скрываю" in await feed(message=msg("/pal off"))
     assert "Выключил" in await feed(message=msg("/auto off"))
     assert "Отслеживаю" in await feed(message=msg("/list"))
+    assert "Отслеживаю" in await feed(message=msg("📋 Мои запросы"))
+    assert "Лента пока пустая" in await feed(message=msg("🛍 Лента"))
     assert "Удалено" in await feed(message=msg("/clear"))
 
 
@@ -725,3 +731,105 @@ async def test_only_new(tmp_path):
     app.db.set_only_new(5, False)
     await app.poll_once()
     assert bot.send_message.await_count == 2                             # старое снова приходит
+
+
+async def test_feed(tmp_path):
+    from datetime import datetime
+
+    from aiogram import Dispatcher
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+    pics = ["https://x/1.jpg", "https://x/2.jpg"]
+    ads = [ad(id=i, price=20000) for i in range(1, 12)] + [
+        ad(id=50, price=4000, images=pics), ad(id=51, price=9000, images=pics), ad(id=52, price=6000)]
+    app, bot, _ = make_app(tmp_path, ads, push=False)
+    app.db.add_watch(5, "stone island", 10000, None)
+    await app.poll_once()
+    await app.poll_once()
+    assert bot.send_message.await_count == 1 and bot.send_photo.await_count == 0  # одно уведомление вместо трёх карточек
+    assert "Новых находок: 3" in bot.send_message.call_args.args[1]
+    dp = Dispatcher()
+    dp.include_router(app.router)
+    user = User(id=5, is_bot=False, first_name="x")
+
+    def msg(text=None):
+        return Message(message_id=7, date=datetime.now(), chat=Chat(id=5, type="private"), from_user=user, text=text)
+
+    async def press(data):
+        await dp.feed_update(bot, Update(update_id=1, callback_query=CallbackQuery(
+            id="1", from_user=user, chat_instance="1", data=data, message=msg("x"))))
+
+    def kb(call):
+        return [b for row in call.kwargs["reply_markup"].inline_keyboard for b in row]
+
+    def edited():
+        return bot.edit_message_media.call_args
+
+    await press("f:open")
+    card = bot.send_photo.call_args
+    assert "🆕" in card.kwargs["caption"] and "1 из 3" in [b.text for b in kb(card)]
+    assert any(b.url and "kufar" in b.url for b in kb(card)) and any(b.url and "ebay" in b.url for b in kb(card))
+    assert app.db.unseen(5) == 2
+    # листаем вправо по кругу
+    seen = set()
+    data = next(b.callback_data for b in kb(card) if b.text == "▶️")
+    for _ in range(3):
+        await press(data)
+        seen.add(next(b.text for b in kb(edited()) if " из " in b.text))
+        data = next(b.callback_data for b in kb(edited()) if b.text == "▶️")
+    assert seen == {"1 из 3", "2 из 3", "3 из 3"} and app.db.unseen(5) == 0
+    # фильтр по цене и сортировка
+    await press("f:set:price:5000")
+    assert "подходит: 1" in bot.edit_message_caption.call_args.kwargs["caption"]
+    await press("f:done")
+    assert "40 BYN" in edited().args[0].caption
+    await press("f:reset")
+    await press("f:set:sort:price")
+    assert app.db.find_ids(5, app.db.filters(5)) == [50, 52, 51]
+    await press("f:set:percent:70")
+    assert app.db.find_ids(5, app.db.filters(5)) == [50, 52]
+    await press("f:reset")
+    await press("f:brands")
+    assert "Stone Island (3)" in [b.text for b in kb(bot.edit_message_caption.call_args)]
+    await press(f"f:set:kind:{list(catalog.TYPES).index('шапка')}")
+    await press("f:done")
+    assert "ничего нет" in edited().args[0].caption
+    await press("f:reset")
+    # второе фото, избранное, скрыть
+    await press("f:img:50:1")
+    assert edited().args[0].media == pics[1]
+    await press("f:like:50")
+    await press("f:set:liked:1")
+    assert app.db.find_ids(5, app.db.filters(5)) == [50]
+    await press("f:reset")
+    await press("f:hide:51")
+    assert len(app.db.find_ids(5, app.db.filters(5))) == 2
+    # Telegram не смог скачать фото: загружаем сами
+    bot.edit_message_media.side_effect = [TelegramBadRequest(None, "wrong file"), None]
+    await press("f:go:50")
+    assert type(edited().args[0].media).__name__ == "BufferedInputFile"
+    # все callback_data влезают в лимит Telegram
+    for c in bot.edit_message_caption.call_args_list + bot.edit_message_media.call_args_list:
+        assert all(len((b.callback_data or "").encode()) <= 64 for b in kb(c))
+
+
+def test_feed_backfill_and_blank(tmp_path):
+    from bot.feed import BLANK
+    app, _, _ = make_app(tmp_path, [], push=False)
+    a = ad(id=1, price=5000)
+    app.db.save_ad(a); app.db.mark_sent(5, a)
+    app.backfill(); app.backfill()
+    assert app.db.find_ids(5, app.db.filters(5)) == [1] and not app.feed.pending
+    assert BLANK.startswith(b"\x89PNG")
+
+
+def test_longest_card_fits_caption():
+    import re
+    a = ad(subject="Худи Stone Island " + "ж" * 200, body="ы" * 900 + " срочно торг", price=99900, size="50 (L), 52 (XL)",
+           condition="Б/у", place="Минская область, Марьина Горка", listed_at="2020-01-01T00:00:00Z")
+    d = evaluate(Watch(1, 1, "stone island", 999900, None), a, comps(*[20000] * 20, condition="Б/у"))
+    text = views.deal_text(d, views.luck_header(["продаёт вещь родных", "пишет как обычный человек, а не перекуп",
+                                                 "бренд с ошибкой", "бренд только в описании", "модель не указана"]))
+    visible = len(re.sub(r"<[^>]+>", "", text))
+    assert visible < 1000, visible

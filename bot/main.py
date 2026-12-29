@@ -9,13 +9,14 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from . import catalog, config, luck, views
 from .db import DB
 from .deals import DEFAULT_DISCOUNT, Deal, Query, Watch, classify, evaluate, is_shop, parse_watch
 from .kufar import ITEM_RE, Ad, Kufar, KufarError
 from .pricing import find_market
+from .feed import BTN_LIST, MENU, Feed
 from .legit import MAX_PHOTOS, LegitChecker, LegitError
 
 log = logging.getLogger("bot")
@@ -44,7 +45,11 @@ class App:
         self.busy: set[int] = set()
         self.luck_at = 0                       # какой особый запрос следующий
         self.luck_seen: set[tuple] = set()     # что уже проверяли на «удачу»
+        self.feed = Feed(self)
+        self.commands = Router()
         self.router = Router()
+        # Лента первой: в commands последним стоит обработчик «Не понял», он ловит любой текст
+        self.router.include_routers(self.feed.router, self.commands)
         self._routes()
 
     # --- поиск ---
@@ -123,6 +128,7 @@ class App:
             for chat_id in chats:
                 try:
                     await self.send_lucky(chat_id, ads)
+                    await self.feed.notify(chat_id)
                 except TelegramForbiddenError:
                     log.warning("чат %s заблокировал бота", chat_id)
 
@@ -131,6 +137,30 @@ class App:
         for ad in ads:
             self.db.save_ad(ad)
         return ads
+
+    def in_feed(self, chat_id: int) -> bool:
+        return self.db.pref(chat_id, "push", "off") != "on"
+
+    async def deliver(self, chat_id: int, deals: list[Deal], cap: int, header: str = "") -> None:
+        """В ленту кладём всё, отдельными сообщениями шлём только cap лучших."""
+        if self.in_feed(chat_id):
+            cap = len(deals)
+        for deal in deals[:cap]:
+            await self.send_deal(chat_id, deal, header)
+        for deal in deals[cap:]:
+            self.db.mark_sent(chat_id, deal.ad)
+
+    def backfill(self) -> None:
+        """После обновления со старой версии кладём в ленту то, что уже присылали сообщениями."""
+        for chat_id in self.cfg.allowed_users:
+            if self.db.pref(chat_id, "backfilled"):
+                continue
+            self.db.set_pref(chat_id, "backfilled", "1")
+            for ad in self.db.sent_ads(chat_id):
+                found = classify(ad)
+                if found and (deal := evaluate(Watch(0, chat_id, "", None, None), ad, self.db.comps(*found))):
+                    self.feed.add(chat_id, deal, "")
+            self.feed.pending.discard(chat_id)
 
     async def send_deal(self, chat_id: int, deal: Deal, header: str = "") -> None:
         buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
@@ -142,6 +172,9 @@ class App:
         if self.db.was_sent(chat_id, deal.ad):  # успел отправить параллельный поиск
             return
         self.db.mark_sent(chat_id, deal.ad)
+        if self.in_feed(chat_id):
+            self.feed.add(chat_id, deal, header)
+            return
         for _ in range(3):
             try:
                 if deal.ad.images:
@@ -167,15 +200,10 @@ class App:
                 everything += await self.fetch(extra, pages=3)
         deals = self.deals_for(watch, ads)
         deals.sort(key=lambda d: (d.too_cheap, -(d.percent or 0), d.ad.price))
-        for deal in deals[:FIRST_BATCH]:
-            await self.send_deal(watch.chat_id, deal)
-        for deal in deals[FIRST_BATCH:]:
-            self.db.mark_sent(watch.chat_id, deal.ad)
+        await self.deliver(watch.chat_id, deals, FIRST_BATCH)
         autos = self.auto_deals(watch.chat_id, [watch], everything)
-        for deal in autos[:AUTO_BATCH]:
-            await self.send_deal(watch.chat_id, deal, views.AUTO_HEADER)
-        for deal in autos[AUTO_BATCH:]:
-            self.db.mark_sent(watch.chat_id, deal.ad)
+        await self.deliver(watch.chat_id, autos, AUTO_BATCH, views.AUTO_HEADER)
+        await self.feed.notify(watch.chat_id, force=True)
         return len(deals)
 
     async def poll_once(self) -> None:
@@ -200,6 +228,7 @@ class App:
                             await self.send_deal(chat_id, deal)
                     for deal in self.auto_deals(chat_id, own, ads)[:AUTO_BATCH]:
                         await self.send_deal(chat_id, deal, views.AUTO_HEADER)
+                    await self.feed.notify(chat_id)
                 except TelegramForbiddenError:
                     log.warning("чат %s заблокировал бота", chat_id)
 
@@ -286,11 +315,11 @@ class App:
     # --- команды ---
 
     def _routes(self) -> None:
-        r = self.router
+        r = self.commands
 
         @r.message(Command("start", "help"))
         async def help_(m: Message):
-            await m.answer(views.HELP)
+            await m.answer(views.HELP, reply_markup=MENU)
 
         @r.message(Command("brands"))
         async def brands(m: Message):
@@ -313,7 +342,9 @@ class App:
             except KufarError as e:
                 await m.answer(f"{e}. Отслеживание сохранено, продолжу сам.")
                 return
-            if n > FIRST_BATCH:
+            if n and self.in_feed(m.chat.id):
+                await m.answer(f"Подходит {n}, всё в ленте. Новые буду добавлять туда же.")
+            elif n > FIRST_BATCH:
                 await m.answer(f"Подходит {n}, прислал {FIRST_BATCH} лучших. Дальше буду слать только новые.")
             elif n == 0:
                 await m.answer("Сейчас ничего подходящего. Напишу, как только появится.")
@@ -350,6 +381,14 @@ class App:
                            "Начать отсчёт заново: /new\nВыключить: /new off" if on else
                            "Выключил. Снова шлю и то, что уже висит.")
 
+        @r.message(Command("push"))
+        async def push(m: Message, command: CommandObject):
+            arg = (command.args or "").strip().lower()
+            if arg in ("on", "off"):
+                self.db.set_pref(m.chat.id, "push", arg)
+            await m.answer("Собираю находки в ленту: /feed\nСлать каждую отдельным сообщением: /push on"
+                           if self.in_feed(m.chat.id) else "Шлю каждую находку отдельно. Вернуть ленту: /push off")
+
         @r.message(Command("luck"))
         async def luck_(m: Message, command: CommandObject):
             arg = (command.args or "").strip().lower()
@@ -368,6 +407,7 @@ class App:
                            "Скрываю то, что слишком дёшево для оригинала. Показывать: /pal on")
 
         @r.message(Command("list"))
+        @r.message(F.text == BTN_LIST)
         async def list_(m: Message):
             ws = self.db.watches(m.chat.id)
             if not ws:
@@ -439,11 +479,10 @@ class App:
                 continue
             best += deals
         best.sort(key=lambda d: (d.too_cheap, -(d.percent or 0)))
-        for d in best[:10]:
-            await self.send_deal(m.chat.id, d)
-        for d in best[10:]:
-            self.db.mark_sent(m.chat.id, d.ad)
-        text = f"Готово. Нашёл {len(best)}, прислал лучшие {min(10, len(best))}. Дальше только новые."
+        await self.deliver(m.chat.id, best, 10)
+        text = (f"Готово. Нашёл {len(best)}, всё в ленте." if self.in_feed(m.chat.id) else
+                f"Готово. Нашёл {len(best)}, прислал лучшие {min(10, len(best))}. Дальше только новые.")
+        await self.feed.notify(m.chat.id, force=True)
         await m.answer(text + (f"\nКуфар не ответил по {failed} брендам, доберу позже." if failed else ""))
 
 
@@ -457,6 +496,9 @@ async def main() -> None:
         dp.message.outer_middleware(Access(cfg.allowed_users))
         dp.callback_query.outer_middleware(Access(cfg.allowed_users))
         dp.include_router(app.router)
+        app.backfill()
+        with suppress(Exception):  # меню команд рядом с полем ввода, без него тоже работает
+            await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in views.COMMANDS])
         poller = asyncio.create_task(app.poll_forever())
         try:
             await dp.start_polling(bot)
