@@ -778,6 +778,12 @@ async def test_feed(tmp_path):
     assert "🆕" in card.kwargs["caption"] and "1 из 3" in [b.text for b in kb(card)]
     assert any(b.url and "kufar" in b.url for b in kb(card)) and any(b.url and "ebay" in b.url for b in kb(card))
     assert app.db.unseen(5) == 2
+    # обновить прямо под карточкой: подсказка и один отчёт, без лишнего сообщения о начале
+    assert "🔄 Обновить" in [b.text for b in kb(card)]
+    before = bot.send_message.await_count
+    await press("f:refresh")
+    assert bot.send_message.await_count == before + 1
+    assert "Проверил запросов: 1" in bot.send_message.call_args.args[1]
     # листаем вправо по кругу
     seen = set()
     data = next(b.callback_data for b in kb(card) if b.text == "▶️")

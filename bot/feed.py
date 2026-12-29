@@ -133,14 +133,15 @@ class Feed:
         extra = [btn("⚙️ Фильтры", "menu")]
         if len(images) > 1:
             extra.insert(0, btn(f"🖼 Фото {image + 1}/{len(images)}", f"img:{ad_id}:{image + 1}"))
+        last = [btn("🔄 Обновить", "refresh")]
         if self.app.legit:
-            extra.append(InlineKeyboardButton(text="🔍 Легит", callback_data=f"legit:{ad_id}"))
+            last.append(InlineKeyboardButton(text="🔍 Легит", callback_data=f"legit:{ad_id}"))
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [btn("◀️", f"go:{ids[pos - 1]}"), btn(f"{pos + 1} из {len(ids)}", "nop"),
              btn("▶️", f"go:{ids[(pos + 1) % len(ids)]}")],
             [InlineKeyboardButton(text="🔗 На Куфар", url=f["url"]),
              InlineKeyboardButton(text="💲 Продажи eBay", url=f["ebay"])],
-            actions, extra])
+            actions, extra, last])
         return (images[image] if images else None), caption, kb
 
     async def _photo(self, url: str) -> BufferedInputFile:
@@ -177,16 +178,21 @@ class Feed:
                 return
             await edit(await self._photo(url) if url else BufferedInputFile(BLANK, "blank.png"))
 
-    async def refresh(self, chat_id: int) -> None:
+    def refresh_wait(self, chat_id: int) -> str:
+        n = len({w.search for w in self.db.watches(chat_id)})
+        return "меньше минуты" if n <= 6 else "несколько минут"
+
+    async def refresh(self, chat_id: int, quiet: bool = False) -> None:
+        """quiet: нажали под карточкой, о начале уже сказала всплывающая подсказка."""
         bot, busy = self.app.bot, self.app.refreshing
         if chat_id in busy:
             await bot.send_message(chat_id, "Уже проверяю, подожди немного")
             return
         busy.add(chat_id)
         try:
-            n = len({w.search for w in self.db.watches(chat_id)})
-            wait = "меньше минуты" if n <= 6 else "несколько минут"
-            await bot.send_message(chat_id, f"🔄 Проверяю Куфар, это займёт {wait}…", reply_markup=MENU)
+            if not quiet:
+                await bot.send_message(chat_id, f"🔄 Проверяю Куфар, это займёт {self.refresh_wait(chat_id)}…",
+                                       reply_markup=MENU)
             text = await self.app.refresh(chat_id)
         except Exception:
             log.exception("ошибка обновления")
@@ -267,8 +273,11 @@ class Feed:
                 await self.open(chat, int(args[0]) if args else None)
                 return
             if action == "refresh":
-                await c.answer()
-                await self.refresh(chat)
+                if chat in self.app.refreshing:
+                    await c.answer("Уже проверяю, подожди немного")
+                    return
+                await c.answer(f"🔄 Проверяю Куфар: {self.refresh_wait(chat)}. Можешь листать дальше")
+                await self.refresh(chat, quiet=True)
                 return
             if action == "go":
                 await self.show(m, int(args[0]))
