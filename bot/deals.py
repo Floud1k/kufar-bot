@@ -117,7 +117,8 @@ def explain(ad: Ad) -> tuple[str, str] | str:
     brand = catalog.brand_of(ad.subject, ad.body)
     if not brand:
         return "непонятно, какой бренд"
-    kind = catalog.type_of(catalog.drop_tags(ad.subject)) or catalog.type_of(ad.body)
+    kind = catalog.type_of(catalog.drop_tags(ad.subject)) or catalog.first_type(ad.hint) \
+        or catalog.type_of(ad.body) or catalog.CATEGORY_KIND.get(ad.category)
     return (brand, kind) if kind else "не написано, что за вещь"
 
 
@@ -159,7 +160,7 @@ def matches(watch: Watch, ad: Ad, brand: str, kind: str) -> bool:
     if want_brand and want_brand != brand:
         return False
     want_kind = catalog.type_of(q)
-    if want_kind and want_kind != kind:
+    if want_kind and want_kind != kind and (want_kind, kind) != ("кроссовки", "обувь"):
         return False
     title = catalog.norm(ad.subject)
     text = catalog.norm(f"{ad.subject} {ad.body}")

@@ -565,3 +565,40 @@ async def test_auto_batch_limit(tmp_path):
 ])
 def test_new_brands(subject, want):
     assert classify(ad(subject=subject)) == want
+
+
+@pytest.mark.parametrize("subject,category,hint,want", [  # с живого скрина
+    ("stone island", "19010", "", ("Stone Island", "одежда")),
+    ("Stone island(не с.p company)", "19010", "", ("Stone Island", "одежда")),
+    ("Palm angels Tie-dye(track,stone island,balenci)", "19010", "", ("Palm Angels", "одежда")),
+    ("yohji yamamoto y-3 ggl archive stone island bape", "19010", "", ("Y-3", "одежда")),
+    ("Lanvin curb (c.p,stone island,amiri,bape,Nike,ami)", "19020", "", ("Lanvin", "обувь")),
+    ("Свитшот Cavempt(track,stone island,amiri,drip)", "19010", "", ("Cavempt", "худи")),
+    ("stone island", "19010", "Толстовки, футболки", ("Stone Island", "худи")),
+    ("stone island", "19030", "", None),
+    ("stone island", "", "", None),
+    ("Патчи Stone Island Junior", "19030", "", None),
+    ("кепка Gutta Hawk ( raf simons, stone island )", "19030", "", None),
+    ("джинсы dripary(не raf simons,gucci,stone island)", "19010", "", None),
+])
+def test_kind_from_category(subject, category, hint, want):
+    assert classify(ad(subject=subject, category=category, hint=hint)) == want
+
+
+def test_vague_kind_has_no_market():
+    pool = comps(*[20000] * 20, subject="stone island")
+    a = ad(subject="stone island", category="19010", price=5000)
+    d = evaluate(Watch(1, 1, "stone island", 10000, None), a, pool)
+    assert d.market is None and "не написал" in views.deal_text(d)
+    assert evaluate(Watch(1, 1, "stone island", None, 40), a, pool) is None
+    assert evaluate(Watch(1, 1, "stone island худи", 10000, None), a, pool) is None
+    shoe = ad(subject="Nike Pegasus", category="19020", price=5000)
+    assert evaluate(Watch(1, 1, "nike кроссовки", 10000, None), shoe, [])
+    assert evaluate(Watch(1, 1, "nike dunk", 10000, None), shoe, []) is None
+
+
+def test_hint_from_params():
+    raw = {**RAW, "ad_parameters": RAW["ad_parameters"] + [{"p": "clothes_type", "vl": "Толстовки"},
+                                                           {"p": "clothes_size", "vl": "50 (L)"}]}
+    a = parse_ad(raw)
+    assert "Толстовки" in a.hint and "50" not in a.hint and "Минск" not in a.hint and a.size == "50 (L)"

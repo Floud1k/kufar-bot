@@ -100,6 +100,8 @@ def find_market(ad: Ad, brand: str, kind: str, comps: list[Comp]) -> Market | No
     if cond:
         steps.append(([c for c in model if c.condition == ad.condition], MIN_MODEL_SAMPLE, f"{name}, {cond}"))
     steps.append((model, MIN_MODEL_SAMPLE, name))
+    if kind in catalog.VAGUE:  # тип неизвестен: сравниваем только с той же моделью
+        return next((m for args in steps if (m := _market(*args))), None)
     if cond:
         steps.append(([c for c in comps if c.condition == ad.condition], MIN_SAMPLE, f"{brand}, {kind}, {cond}"))
     steps.append((comps, MIN_SAMPLE, f"{brand}, {kind}"))

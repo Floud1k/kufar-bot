@@ -49,7 +49,7 @@ BRANDS: dict[str, list[str]] = {
     "Yohji Yamamoto": ["yohji", "yamamoto", "ямамото", "йоджи ямамото"],
     "Amiri": ["амири"],
     "Dior": ["christian dior", "диор"],
-    "Vetements": ["ветементс"],
+    "Vetements": ["ветементс", "ветмо"],
     "Missoni": ["миссони"],
     "Louis Vuitton": ["луи виттон", "луи витон", "louis vuiton", "lv"],
     "Versace": ["версаче", "versus versace"],
@@ -69,6 +69,8 @@ BRANDS: dict[str, list[str]] = {
     "Evisu": ["эвису"],
     "Corteiz": ["crtz", "кортеиз"],
     "Trapstar": ["трапстар"],
+    "Lanvin": ["ланвин"],
+    "Cavempt": ["cav empt"],
 }
 
 # Тип вещи -> начала слов, со знаком $ слово целиком. Порядок важен: «джинсовая куртка» это куртка.
@@ -94,6 +96,10 @@ TYPES: dict[str, list[str]] = {
     "шапка": ["шапк", "кепк", "бейсбол", "панам", "beanie", "snapback", "cap$", "hat$"],
     "сумка": ["сумк", "рюкзак", "мессенджер", "барсетк", "bag", "backpack"],
 }
+
+# Категория Куфара -> тип, если продавец не написал, что за вещь. Коды с живой выдачи.
+CATEGORY_KIND = {"19010": "одежда", "19020": "обувь"}
+VAGUE = frozenset(CATEGORY_KIND.values())  # внутри них цены сравнивать нельзя: футболка и пуховик
 
 # Уточняющие слова. Если такое есть в запросе, одного типа мало: в объявлении должно быть
 # это слово или его вариант. «nike dunk» не найдёт Air Max, «ветровка» не найдёт пуховик.
@@ -213,6 +219,13 @@ def type_of(text: str) -> str | None:
     # «Поло» в названии бренда это не тип вещи.
     t = t.replace("polo ralph lauren", "ralph lauren")
     return next((name for name, rx in _TYPE_RE.items() if rx.search(t)), None)
+
+
+def first_type(text: str) -> str | None:
+    """Тип, названный раньше всех: «Толстовки, футболки» -> худи."""
+    t = norm(text)
+    found = [(m.start(), name) for name, rx in _TYPE_RE.items() if (m := rx.search(t))]
+    return min(found)[1] if found else None
 
 
 def admits_fake(text: str) -> bool:

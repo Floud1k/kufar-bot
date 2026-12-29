@@ -190,6 +190,7 @@ class App:
         if page and page.images:
             if ad:
                 page.subject, page.price = page.subject or ad.subject, page.price or ad.price
+                page.category, page.hint = ad.category, ad.hint
                 page.condition, page.body = ad.condition, page.body or ad.body
             ad = page
         if not ad:

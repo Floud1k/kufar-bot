@@ -41,6 +41,9 @@ async def main(query: str) -> None:
         print("\nКатегории Куфара:")
         for cat, c in sorted(categories.items(), key=lambda g: -sum(g[1].values())):
             print(f"  {cat}: одежда {c['одежда']} из {sum(c.values())}")
+        print("\nПоля объявлений:")
+        for ad in [a for a in ads if a.hint][:4]:
+            print(f"  [{ad.category}] {ad.subject[:30]}: {ad.hint[:150]}")
         if ads:
             try:
                 page = await k.item(ads[0].id)

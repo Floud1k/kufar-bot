@@ -1,5 +1,6 @@
 from html import escape
 
+from .catalog import VAGUE
 from .deals import Deal, Watch
 from .legit import Verdict
 
@@ -77,6 +78,8 @@ def deal_text(d: Deal, auto: bool = False) -> str:
         else:
             lines.append(f"📈 Навар {money(low)[:-4]}–{money(high)}, если вещь оригинал" if low != high
                          else f"📈 Навар ~{money(high)}, если вещь оригинал")
+    elif d.kind in VAGUE:
+        lines.append("❔ Продавец не написал, что это за вещь. Смотри фото, цену сравнить не с чем")
     else:
         lines.append("📊 Похожих вещей мало, цену продажи пока не посчитать")
     info = [escape(x) for x in (ad.size and f"размер {ad.size}", ad.condition, ad.place) if x]
