@@ -1,8 +1,10 @@
 from html import escape
+from urllib.parse import urlencode
 
-from .catalog import VAGUE
+from .catalog import VAGUE, drop_tags, is_tag_spam
 from .deals import Deal, Watch
 from .legit import Verdict
+from .pricing import model_words
 
 HELP = """<b>Ищу брендовую одежду на Куфаре дешевле рынка и проверяю на оригинал</b>
 
@@ -20,6 +22,7 @@ HELP = """<b>Ищу брендовую одежду на Куфаре дешев
 
 /auto 40: сам кидаю всё, что увижу на 40% дешевле похожих, даже вне запросов
 /auto off: не кидать лишнего
+/pal on: показывать и то, что слишком дёшево для оригинала (обычно скрываю)
 
 /all 50: следить сразу за всеми брендами, скидка от 50%
 /list: что отслеживаю, там же удаление
@@ -28,6 +31,19 @@ HELP = """<b>Ищу брендовую одежду на Куфаре дешев
 
 <b>Легит-чек</b>
 Нажми кнопку под находкой, пришли ссылку на объявление или фото вещи. Лучше всего: бирка на вороте, бирка состава, логотип крупно, молния, швы."""
+
+_EN = {"кроссовки": "sneakers", "обувь": "shoes", "ботинки": "boots", "шорты": "shorts", "худи": "hoodie",
+       "свитер": "sweater", "куртка": "jacket", "джинсы": "jeans", "штаны": "pants", "поло": "polo",
+       "футболка": "t-shirt", "рубашка": "shirt", "костюм": "tracksuit", "платье": "dress", "шапка": "hat",
+       "сумка": "bag"}
+
+
+def ebay_url(d: Deal) -> str:
+    """Поиск по проданным вещам: там видны цены реальных сделок."""
+    model = sorted(w for w in model_words(drop_tags(d.ad.subject), d.brand) if w.isascii())[:3]
+    words = " ".join([d.brand, *model, _EN.get(d.kind, "")]).strip()
+    return "https://www.ebay.com/sch/i.html?" + urlencode({"_nkw": words, "LH_Sold": 1, "LH_Complete": 1})
+
 
 VERDICTS = {
     "likely_authentic": "✅ Похоже на оригинал",
@@ -87,6 +103,8 @@ def deal_text(d: Deal, auto: bool = False) -> str:
         lines.append("📍 " + " · ".join(info))
     if d.too_cheap:
         lines.append("⚠️ Слишком дёшево для бренда. Проверь на подделку и не плати вперёд")
+    if is_tag_spam(ad.subject):
+        lines.append("⚠️ В названии куча брендов. Какой на самом деле, смотри по фото и бирке")
     if ad.body:
         body = " ".join(ad.body.split())
         lines.append(f"\n<i>{escape(body[:180])}{'…' if len(body) > 180 else ''}</i>")

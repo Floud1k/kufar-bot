@@ -105,7 +105,9 @@ def parse_watch(text: str) -> tuple[str, int | None, int | None, int | None]:
 
 
 def is_shop(ad: Ad) -> bool:
-    return ad.company or catalog.is_shop_text(f"{ad.subject} {ad.body}")
+    # Три и больше размеров в одном объявлении: это не личная вещь, а торговля
+    many_sizes = len([s for s in ad.size.split(", ") if s.strip()]) >= 3
+    return ad.company or many_sizes or catalog.is_shop_text(f"{ad.subject} {ad.body}")
 
 
 def explain(ad: Ad) -> tuple[str, str] | str:
@@ -182,7 +184,7 @@ def matches(watch: Watch, ad: Ad, brand: str, kind: str) -> bool:
     return all(_has(text, _stem(w)) for w in rest)
 
 
-def evaluate(watch: Watch, ad: Ad, comps: list[Comp]) -> Deal | None:
+def evaluate(watch: Watch, ad: Ad, comps: list[Comp], hide_fakes: bool = True) -> Deal | None:
     """comps: вещи того же бренда и типа, из них выберутся самые похожие."""
     if ad.price <= 0 or is_shop(ad):
         return None
@@ -190,6 +192,8 @@ def evaluate(watch: Watch, ad: Ad, comps: list[Comp]) -> Deal | None:
     if not found or not matches(watch, ad, *found):
         return None
     brand, kind = found
+    if hide_fakes and ad.price < catalog.fake_below(brand, kind):
+        return None
     market = find_market(ad, brand, kind, comps)
     percent = round(100 * (1 - ad.price / market.price)) if market else None
     if watch.max_price is not None and ad.price > watch.max_price:

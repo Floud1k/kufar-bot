@@ -18,6 +18,15 @@ from bot.pricing import Comp, estimate_haggle, estimate_resale, find_market, mod
 JPG = b"\xff\xd8\xff" + b"0" * 50
 
 
+FLOORS = dict(catalog.FAKE_BELOW)
+
+
+@pytest.fixture(autouse=True)
+def no_floors(monkeypatch):
+    """Пороги пали проверяем отдельно, в остальных тестах цены условные."""
+    monkeypatch.setattr(catalog, "FAKE_BELOW", {})
+
+
 def comps(*prices, subject="Худи Stone Island", condition=""):
     return [Comp(1000 + i, subject, condition, p) for i, p in enumerate(prices)]
 
@@ -280,6 +289,8 @@ async def test_commands_through_dispatcher(tmp_path):
     assert "Готово" in await feed(message=msg("/all 50"))
     assert "от 40%" in await feed(message=msg("/auto"))
     assert "30%" in await feed(message=msg("/auto 30"))
+    assert "Показываю" in await feed(message=msg("/pal on"))
+    assert "Скрываю" in await feed(message=msg("/pal off"))
     assert "Выключил" in await feed(message=msg("/auto off"))
     assert "Отслеживаю" in await feed(message=msg("/list"))
     assert "Удалено" in await feed(message=msg("/clear"))
@@ -602,3 +613,37 @@ def test_hint_from_params():
                                                            {"p": "clothes_size", "vl": "50 (L)"}]}
     a = parse_ad(raw)
     assert "Толстовки" in a.hint and "50" not in a.hint and "Минск" not in a.hint and a.size == "50 (L)"
+
+
+def test_fakes_hidden_and_not_in_prices(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "FAKE_BELOW", FLOORS)
+    db = DB(str(tmp_path / "f.db"))
+    title = "Худи Vetements"
+    for i in range(30):
+        db.save_ad(ad(id=i + 1, subject=title, price=12000))      # паль
+    for i in range(10):
+        db.save_ad(ad(id=i + 100, subject=title, price=60000))    # похоже на оригинал
+    db.save_ad(ad(id=200, subject="Зип-худи Vetements Rick Owens Balenciaga", price=30000))
+    db.save_ad(ad(id=201, subject=title, price=30000, size="48 (M), 50 (L), 52 (XL), 52-54 (XXL)"))
+    pool = db.comps("Vetements", "худи")
+    assert len(pool) == 10
+    w = Watch(1, 1, "vetements", 99900, None)
+    d = evaluate(w, ad(id=999, subject=title, price=30000), pool)
+    assert d.market.price == 60000 and d.percent == 50
+    assert evaluate(w, ad(subject=title, price=12000), pool) is None
+    assert evaluate(w, ad(subject=title, price=12000), pool, hide_fakes=False)
+    # объявление со скрина: четыре размера сразу
+    assert evaluate(w, ad(subject=title, price=30000, size="48 (M), 50 (L), 52 (XL), 52-54 (XXL)"), pool) is None
+    assert evaluate(w, ad(subject=title, price=30000, size="50 (L), 52 (XL)"), pool)
+    spam = evaluate(w, ad(subject="Зип-худи Vetements Champion Rick Owens Balenciaga", price=30000), pool)
+    assert "куча брендов" in views.deal_text(spam)
+    assert catalog.fake_below("Nike", "худи") == 0 and catalog.fake_below("Vetements", "футболка") == 10000
+
+
+def test_ebay_link():
+    d = evaluate(Watch(1, 1, "nike", 99900, None), ad(subject="Кроссовки Nike Air Max 90"), [])
+    assert "_nkw=Nike+90+air+max+sneakers" in views.ebay_url(d) and "LH_Sold=1" in views.ebay_url(d)
+
+
+def test_floor_table_names_exist():
+    assert set(FLOORS) <= set(catalog.BRANDS)

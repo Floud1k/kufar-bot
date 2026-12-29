@@ -6,6 +6,7 @@ from statistics import median
 
 import aiohttp
 
+from .catalog import fake_below
 from .deals import explain, is_shop
 from .kufar import Kufar, KufarError
 
@@ -24,6 +25,8 @@ async def main(query: str) -> None:
                 found = "нет цены"
             elif not isinstance(found, str) and is_shop(ad):
                 found = "магазин"
+            elif not isinstance(found, str) and ad.price < fake_below(*found):
+                found = "слишком дёшево для оригинала"
             if isinstance(found, str):
                 skipped[found].append(ad)
             else:

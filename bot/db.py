@@ -3,6 +3,7 @@ import sqlite3
 import time
 from dataclasses import asdict
 
+from . import catalog
 from .deals import Watch, classify, is_shop
 from .kufar import Ad
 from .pricing import Comp
@@ -18,6 +19,7 @@ CREATE INDEX IF NOT EXISTS ads_market ON ads(brand, kind);
 CREATE TABLE IF NOT EXISTS sent(
   chat_id INTEGER, ad_id INTEGER, price INTEGER, PRIMARY KEY(chat_id, ad_id));
 CREATE TABLE IF NOT EXISTS auto(chat_id INTEGER PRIMARY KEY, percent INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS show_fakes(chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
@@ -62,6 +64,13 @@ class DB:
     def set_auto(self, chat_id: int, percent: int) -> None:
         self.c.execute("INSERT OR REPLACE INTO auto VALUES(?,?)", (chat_id, percent))
 
+    def shows_fakes(self, chat_id: int) -> bool:
+        return self.c.execute("SELECT 1 FROM show_fakes WHERE chat_id=?", (chat_id,)).fetchone() is not None
+
+    def set_show_fakes(self, chat_id: int, on: bool) -> None:
+        self.c.execute("INSERT OR IGNORE INTO show_fakes VALUES(?)" if on else
+                       "DELETE FROM show_fakes WHERE chat_id=?", (chat_id,))
+
     def save_ad(self, ad: Ad) -> None:
         brand, kind = classify(ad) or (None, None)
         self.c.execute(
@@ -75,10 +84,10 @@ class DB:
 
     def comps(self, brand: str, kind: str) -> list[Comp]:
         since = int(time.time()) - MARKET_DAYS * 86400
-        rows = self.c.execute("SELECT id, data FROM ads WHERE brand=? AND kind=? AND price>0 AND seen_at>?",
-                              (brand, kind, since)).fetchall()
+        rows = self.c.execute("SELECT id, data FROM ads WHERE brand=? AND kind=? AND price>0 AND price>=? AND seen_at>?",
+                              (brand, kind, catalog.fake_below(brand, kind), since)).fetchall()
         return [Comp(i, d["subject"], d["condition"], d["price"]) for i, d in ((i, json.loads(x)) for i, x in rows)
-                if not is_shop(Ad(**d))]  # в магазинах цены другие, сравнение они портят
+                if not is_shop(Ad(**d)) and not catalog.is_tag_spam(d["subject"])]  # магазины и паль портят сравнение
 
     def was_sent(self, chat_id: int, ad: Ad) -> bool:
         """Повторно шлём, только если цена упала ещё хотя бы на 10%."""

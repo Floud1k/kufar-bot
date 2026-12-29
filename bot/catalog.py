@@ -97,6 +97,24 @@ TYPES: dict[str, list[str]] = {
     "сумка": ["сумк", "рюкзак", "мессенджер", "барсетк", "bag", "backpack"],
 }
 
+# Ниже этой цены (BYN, б/у худи) оригинал почти не встречается: считаем палью.
+# Это прикидка на глаз, а не справочник. Знаешь рынок лучше, поправь.
+FAKE_BELOW: dict[str, int] = {
+    "Louis Vuitton": 300, "Dior": 300, "Vetements": 250, "Balenciaga": 250, "Moncler": 250, "Amiri": 250,
+    "Gucci": 200, "Prada": 200, "Rick Owens": 200, "Raf Simons": 200, "Maison Margiela": 200, "Lanvin": 200,
+    "Off-White": 150, "Palm Angels": 150, "Arc'teryx": 120, "Stone Island": 100, "Bape": 100, "C.P. Company": 90,
+    "Burberry": 80, "Dsquared2": 80, "Supreme": 70, "Corteiz": 60, "Trapstar": 60,
+}
+# Во сколько раз порог для других вещей отличается от худи
+_KIND_FACTOR = {"куртка": 1.5, "костюм": 1.5, "свитер": 1, "худи": 1, "кроссовки": 1, "ботинки": 1,
+                "джинсы": 0.7, "штаны": 0.7, "сумка": 0.6, "платье": 0.6}
+
+
+def fake_below(brand: str, kind: str) -> int:
+    """Порог в копейках, 0 = для бренда порога нет."""
+    return int(FAKE_BELOW.get(brand, 0) * _KIND_FACTOR.get(kind, 0.4) * 100)
+
+
 # Категория Куфара -> тип, если продавец не написал, что за вещь. Коды с живой выдачи.
 CATEGORY_KIND = {"19010": "одежда", "19020": "обувь"}
 VAGUE = frozenset(CATEGORY_KIND.values())  # внутри них цены сравнивать нельзя: футболка и пуховик
@@ -201,6 +219,11 @@ def drop_tags(subject: str) -> str:
         if n and (n > 1 or "," in part or find_brands(outside)):
             subject = subject.replace(part, " ")
     return subject
+
+
+def is_tag_spam(subject: str) -> bool:
+    """«Зип-худи Vetements Champion Rick Owens Balenciaga»: какой это бренд на самом деле, неизвестно."""
+    return len(find_brands(drop_tags(subject))) >= 3
 
 
 def brand_of(subject: str, body: str = "") -> str | None:

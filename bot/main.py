@@ -49,12 +49,13 @@ class App:
 
     def deals_for(self, watch: Watch, ads: list[Ad]) -> list[Deal]:
         deals, comps = [], {}
+        hide_fakes = not self.db.shows_fakes(watch.chat_id)
         for ad in {a.id: a for a in ads}.values():
             if self.db.was_sent(watch.chat_id, ad) or not (found := classify(ad)):
                 continue
             if found not in comps:
                 comps[found] = self.db.comps(*found)
-            if deal := evaluate(watch, ad, comps[found]):
+            if deal := evaluate(watch, ad, comps[found], hide_fakes):
                 deals.append(deal)
         return deals
 
@@ -77,7 +78,8 @@ class App:
         buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
         if self.legit:
             buttons.append(InlineKeyboardButton(text="🔍 Легит-чек", callback_data=f"legit:{deal.ad.id}"))
-        kb = InlineKeyboardMarkup(inline_keyboard=[buttons])
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            buttons, [InlineKeyboardButton(text="💲 За сколько продали на eBay", url=views.ebay_url(deal))]])
         text = views.deal_text(deal, auto)
         if self.db.was_sent(chat_id, deal.ad):  # успел отправить параллельный поиск
             return
@@ -279,6 +281,15 @@ class App:
             else:
                 now = self.db.auto(m.chat.id)
                 await m.answer(f"Сейчас: {f'от {now}%' if now else 'выключено'}. Поменять: /auto 40 или /auto off")
+
+        @r.message(Command("pal"))
+        async def pal(m: Message, command: CommandObject):
+            arg = (command.args or "").strip().lower()
+            if arg in ("on", "off"):
+                self.db.set_show_fakes(m.chat.id, arg == "on")
+            on = self.db.shows_fakes(m.chat.id)
+            await m.answer("Показываю и то, что слишком дёшево для оригинала. Скрыть: /pal off" if on else
+                           "Скрываю то, что слишком дёшево для оригинала. Показывать: /pal on")
 
         @r.message(Command("list"))
         async def list_(m: Message):
