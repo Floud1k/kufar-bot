@@ -12,9 +12,10 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command, CommandObject
 from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from . import catalog, config, luck, views
+from . import catalog, config, luck, tech, views
 from .db import DB, NEW_AGE
-from .deals import DEFAULT_DISCOUNT, Deal, Query, Watch, classify, evaluate, explain, is_shop, parse_watch
+from .deals import (DEFAULT_DISCOUNT, TECH_DISCOUNT, Deal, Query, Watch, classify, evaluate, explain, is_shop,
+                    parse_watch)
 from .kufar import ITEM_RE, Ad, Kufar, KufarError
 from .pricing import find_market, listed_time
 from .feed import BTN_LIST, MENU, Feed
@@ -89,7 +90,8 @@ class App:
         for ad in {a.id: a for a in ads}.values():
             key = (chat_id, ad.id, ad.price)
             found = classify(ad)
-            if sent >= AUTO_BATCH or key in self.luck_seen or not found or self.db.was_sent(chat_id, ad) \
+            if sent >= AUTO_BATCH or key in self.luck_seen or not found or found[1] in tech.KINDS \
+                    or self.db.was_sent(chat_id, ad) \
                     or not self.db.is_fresh(ad, since):
                 continue
             sellers = self.db.seller_ads(ad.seller)
@@ -166,7 +168,7 @@ class App:
 
     async def send_deal(self, chat_id: int, deal: Deal, header: str = "") -> None:
         buttons = [InlineKeyboardButton(text="Открыть", url=deal.ad.url)]
-        if self.legit:
+        if self.legit and deal.kind not in tech.KINDS:
             buttons.append(InlineKeyboardButton(text="🔍 Легит-чек", callback_data=f"legit:{deal.ad.id}"))
         kb = InlineKeyboardMarkup(inline_keyboard=[
             buttons, [InlineKeyboardButton(text="💲 За сколько продали на eBay", url=views.ebay_url(deal))]])
@@ -198,7 +200,7 @@ class App:
         kind = catalog.type_of(watch.search)
         # Для точного сравнения нужны ещё вещи того же бренда и типа
         for extra in (f"{brand} {kind}" if kind else None, brand):
-            if extra and catalog.norm(extra) != watch.search:
+            if brand and extra and catalog.norm(extra) != watch.search:
                 everything += await self.fetch(extra, pages=3)
         deals = self.deals_for(watch, ads)
         deals.sort(key=lambda d: (d.too_cheap, -(d.percent or 0), d.ad.price))
@@ -253,9 +255,13 @@ class App:
 
     async def refresh(self, chat_id: int) -> str:
         """Проверить всё прямо сейчас и объяснить, что нашлось и что отсеялось."""
+        section = self.db.section(chat_id)
         groups: dict[str, list[Watch]] = defaultdict(list)
         for w in self.db.watches(chat_id):
-            groups[w.search].append(w)
+            if tech.watch_section(w.search) == section:  # второй раздел не ждём, он обновится по кругу сам
+                groups[w.search].append(w)
+        if not groups and section == "tech":
+            return "По железу у тебя нет запросов. Включи всё сразу: /pc, или что-то одно: /add rtx 3060 до 500"
         if not groups:
             return "У тебя нет запросов, поэтому искать нечего. Добавь, например: /add nike до 50, или все бренды: /all 40"
         pages = 3 if len(groups) <= 10 else 1  # мало запросов: смотрим глубже, чтобы захватить все сутки
@@ -286,7 +292,7 @@ class App:
                 added += 1
             else:
                 reasons[self.why_skipped(chat_id, ad)] += 1
-        lines = [f"🔄 <b>Проверил запросов: {len(groups) - failed}</b>", f"Выложено за сутки: {len(new)}",
+        lines = [f"🔄 <b>{'💻' if section == 'tech' else '👕'} Проверил запросов: {len(groups) - failed}</b>", f"Выложено за сутки: {len(new)}",
                  f"✅ Добавил сейчас: {added}", f"👀 Находил раньше: {len(old)}"]
         if reasons:
             lines.append(f"🚫 Не подошло: {sum(reasons.values())}")
@@ -397,10 +403,12 @@ class App:
             except ValueError as e:
                 await m.answer(str(e))
                 return
-            if not catalog.brand_of(Query.parse(query).text):
-                await m.answer("Не вижу в запросе знакомого бренда. Список: /brands")
+            if not catalog.brand_of(Query.parse(query).text) and not tech.target(Query.parse(query).text):
+                await m.answer("Не вижу в запросе знакомого бренда или железа. Список брендов: /brands\n"
+                               "Для железа: /add rtx 3060 до 500, /add ноутбук -25%")
                 return
             watch = self.db.add_watch(m.chat.id, query, max_price, discount, min_price)
+            self.db.set_section(m.chat.id, tech.watch_section(watch.search))
             await m.answer(f"Слежу: {views.escape(views.watch_text(watch))}\nСобираю цены и смотрю, что уже висит…")
             try:
                 n = await self.start_watch(watch)
@@ -420,9 +428,27 @@ class App:
             if not digits.isdigit() or not 5 <= int(digits) <= 95:
                 await m.answer("Напиши скидку от 5 до 95, например /all 50")
                 return
+            self.db.set_section(m.chat.id, "wear")
             watches = [self.db.add_watch(m.chat.id, b, None, int(digits)) for b in catalog.BRANDS]
             await m.answer(f"Слежу за {len(watches)} брендами, скидка от {digits}%. "
                            "Несколько минут собираю цены, потом пришлю самое выгодное.")
+            await self.start_all(m, watches)
+
+        @r.message(Command("pc"))
+        async def pc(m: Message, command: CommandObject):
+            arg = (command.args or str(TECH_DISCOUNT)).strip(" -%").lower()
+            if arg in ("off", "выкл"):
+                n = sum(self.db.del_watch(m.chat.id, w.id) for w in self.db.watches(m.chat.id)
+                        if w.query in tech.QUERIES)
+                await m.answer(f"Выключил поиск железа, убрал запросов: {n}. Включить: /pc")
+                return
+            if not arg.isdigit() or not 5 <= int(arg) <= 95:
+                await m.answer("Напиши скидку от 5 до 95, например /pc 25. Выключить: /pc off")
+                return
+            self.db.set_section(m.chat.id, "tech")
+            watches = [self.db.add_watch(m.chat.id, q, None, int(arg)) for q in tech.QUERIES]
+            await m.answer(f"💻 Слежу за железом и ноутбуками, скидка от {arg}%: {', '.join(tech.KINDS)}.\n"
+                           "Пару минут собираю цены, потом покажу самое выгодное.")
             await self.start_all(m, watches)
 
         @r.message(Command("auto"))
@@ -535,20 +561,26 @@ class App:
 
     async def start_all(self, m: Message, watches: list[Watch]) -> None:
         best: list[Deal] = []
+        later: list[tuple[Watch, list[Ad]]] = []
         failed = 0
         for w in watches:
             try:
-                deals = self.deals_for(w, await self.fetch(w.query, pages=3))
+                found = await self.fetch(w.query, pages=3)
             except KufarError:
                 failed += 1
                 continue
-            best += deals
+            if w.query in tech.QUERIES:  # одна модель попадается в разных запросах: сначала соберём все цены
+                later.append((w, found))
+            else:
+                best += self.deals_for(w, found)
+        ready = {d.ad.id: d for w, found in later for d in self.deals_for(w, found)}
+        best += ready.values()
         best.sort(key=lambda d: (d.too_cheap, -(d.percent or 0)))
         await self.deliver(m.chat.id, best, 10)
         text = (f"Готово. Нашёл {len(best)}, всё в ленте." if self.in_feed(m.chat.id) else
                 f"Готово. Нашёл {len(best)}, прислал лучшие {min(10, len(best))}. Дальше только новые.")
         await self.feed.notify(m.chat.id)
-        await m.answer(text + (f"\nКуфар не ответил по {failed} брендам, доберу позже." if failed else ""))
+        await m.answer(text + (f"\nКуфар не ответил по запросам: {failed}, доберу позже." if failed else ""))
 
 
 async def main() -> None:

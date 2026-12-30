@@ -1,9 +1,10 @@
 import json
 import sqlite3
+import re
 import time
 from dataclasses import asdict
 
-from . import catalog
+from . import catalog, tech
 from .deals import Watch, classify, is_shop
 from .kufar import Ad
 from .pricing import Comp, listed_time
@@ -26,16 +27,25 @@ CREATE TABLE IF NOT EXISTS only_new(chat_id INTEGER PRIMARY KEY, since INTEGER N
 CREATE TABLE IF NOT EXISTS prefs(chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(chat_id, key));
 CREATE TABLE IF NOT EXISTS finds(
   chat_id INTEGER, ad_id INTEGER, brand TEXT, kind TEXT, price INTEGER, percent INTEGER, profit INTEGER,
-  text TEXT, url TEXT, ebay TEXT, images TEXT, added INTEGER, listed INTEGER DEFAULT 0,
+  text TEXT, url TEXT, ebay TEXT, images TEXT, added INTEGER, listed INTEGER DEFAULT 0, city TEXT DEFAULT '',
   seen INTEGER DEFAULT 0, liked INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0, PRIMARY KEY(chat_id, ad_id));
 CREATE TABLE IF NOT EXISTS checks(user_id INTEGER, at INTEGER);
 """
 MARKET_DAYS = 60
 NEW_AGE = 86400  # «новое»: выложено на Куфар не больше суток назад
 FIND_DAYS = 14  # сколько находка живёт в ленте, избранное не удаляется
-FILTERS = {"price": 0, "percent": 0, "profit": 0, "sort": "new", "brand": "", "kind": "", "liked": 0}
+FILTERS = {"price": 0, "percent": 0, "profit": 0, "sort": "new", "brand": "", "kind": "", "city": "", "liked": 0}
+_TECH = ",".join(f"'{k}'" for k in tech.KINDS)
 _ORDER = {"new": "listed DESC", "percent": "percent DESC", "profit": "profit DESC", "price": "price"}
 AUTO_DEFAULT = 40  # с какой выгоды присылать находки вне запросов
+
+
+def city_of(place: str) -> str:
+    """«Минск, Московский» -> Минск, «Минская обл., Борисов» -> Борисов. Поле ad.place: «область, город или район»."""
+    region, _, area = place.partition(", ")
+    if re.fullmatch(r"(?:г\.?\s*)?минск", region.strip(), re.I):
+        return "Минск"
+    return (area or region).strip()
 
 
 class DB:
@@ -55,6 +65,11 @@ class DB:
             for (ad_id,) in self.c.execute("SELECT DISTINCT ad_id FROM finds").fetchall():
                 if ad := self.ad(ad_id):
                     self.c.execute("UPDATE finds SET listed=? WHERE ad_id=?", (self.listed_at(ad), ad_id))
+        if "city" not in [r[1] for r in self.c.execute("PRAGMA table_info(finds)")]:
+            self.c.execute("ALTER TABLE finds ADD COLUMN city TEXT DEFAULT ''")
+            for (ad_id,) in self.c.execute("SELECT DISTINCT ad_id FROM finds").fetchall():
+                if ad := self.ad(ad_id):
+                    self.c.execute("UPDATE finds SET city=? WHERE ad_id=?", (city_of(ad.place), ad_id))
         self.c.execute("CREATE INDEX IF NOT EXISTS ads_seller ON ads(seller)")
 
     def add_watch(self, chat_id: int, query: str, max_price: int | None, discount: int | None,
@@ -136,32 +151,52 @@ class DB:
         self.c.execute("INSERT OR REPLACE INTO prefs VALUES(?,?,?)", (chat_id, key, value))
 
     def filters(self, chat_id: int) -> dict:
-        return {**FILTERS, **json.loads(self.pref(chat_id, "filters", "{}"))}
+        """Фильтры открытого раздела. Город общий для обоих: он не зависит от того, что ищешь."""
+        return {**FILTERS, **json.loads(self.pref(chat_id, self._filters_key(chat_id), "{}")),
+                "city": self.pref(chat_id, "city"), "section": self.section(chat_id)}
+
+    def section(self, chat_id: int) -> str:
+        return self.pref(chat_id, "section", "wear")
+
+    def set_section(self, chat_id: int, section: str) -> None:
+        self.set_pref(chat_id, "section", "tech" if section == "tech" else "wear")
+
+    def _filters_key(self, chat_id: int) -> str:
+        return "filters:tech" if self.section(chat_id) == "tech" else "filters"
 
     def set_filters(self, chat_id: int, f: dict) -> None:
-        self.set_pref(chat_id, "filters", json.dumps(f, ensure_ascii=False))
+        own = {k: v for k, v in f.items() if k not in ("city", "section")}
+        self.set_pref(chat_id, self._filters_key(chat_id), json.dumps(own, ensure_ascii=False))
+        self.set_pref(chat_id, "city", f.get("city", ""))
 
     def add_find(self, chat_id: int, ad_id: int, *, brand, kind, price, percent, profit, text, url, ebay, images,
-                 listed=0) -> None:
+                 listed=0, city="") -> None:
         self.c.execute(
-            "INSERT INTO finds(chat_id,ad_id,brand,kind,price,percent,profit,text,url,ebay,images,added,listed) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,ad_id) DO UPDATE SET price=excluded.price,"
+            "INSERT INTO finds(chat_id,ad_id,brand,kind,price,percent,profit,text,url,ebay,images,added,listed,city) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,ad_id) DO UPDATE SET price=excluded.price,"
             "percent=excluded.percent,profit=excluded.profit,text=excluded.text,images=excluded.images,"
             "added=excluded.added,seen=0",
             (chat_id, ad_id, brand, kind, price, percent, profit, text, url, ebay, json.dumps(images),
-             int(time.time()), listed))
+             int(time.time()), listed, city))
 
-    def find_ids(self, chat_id: int, f: dict) -> list[int]:
-        sql, args = "SELECT ad_id FROM finds WHERE chat_id=? AND hidden=0", [chat_id]
+    @staticmethod
+    def _where(chat_id: int, f: dict) -> tuple[str, list]:
+        sql, args = "chat_id=? AND hidden=0", [chat_id]
+        sql += f" AND kind {'IN' if f.get('section') == 'tech' else 'NOT IN'} ({_TECH})"
         for key, cond in (("price", "price<=?"), ("percent", "percent>=?"), ("profit", "profit>=?"),
-                          ("brand", "brand=?"), ("kind", "kind=?"), ("liked", "liked=?")):
+                          ("brand", "brand=?"), ("kind", "kind=?"), ("city", "city=?"), ("liked", "liked=?")):
             if f[key]:
                 sql += f" AND {cond}"
                 args.append(f[key])
         if f["sort"] == "new" and not f["liked"]:
             sql += " AND listed>=?"
             args.append(int(time.time()) - NEW_AGE)
-        return [r[0] for r in self.c.execute(f"{sql} ORDER BY {_ORDER[f['sort']]}, ad_id DESC", args)]
+        return sql, args
+
+    def find_ids(self, chat_id: int, f: dict) -> list[int]:
+        where, args = self._where(chat_id, f)
+        return [r[0] for r in self.c.execute(
+            f"SELECT ad_id FROM finds WHERE {where} ORDER BY {_ORDER[f['sort']]}, ad_id DESC", args)]
 
     def find(self, chat_id: int, ad_id: int) -> dict:
         row = self.c.execute("SELECT text,url,ebay,images,seen,liked,listed FROM finds WHERE chat_id=? AND ad_id=?",
@@ -169,15 +204,23 @@ class DB:
         return dict(zip(("text", "url", "ebay", "images", "seen", "liked", "listed"), (*row[:3], json.loads(row[3]), *row[4:])))
 
     def find_counts(self, chat_id: int, key: str) -> dict[str, int]:
-        assert key in ("brand", "kind")
-        return dict(self.c.execute(f"SELECT {key}, COUNT(*) FROM finds WHERE chat_id=? AND hidden=0 GROUP BY {key}",
-                                   (chat_id,)))
+        """Что можно выбрать в этом фильтре при остальных включённых, частое первым."""
+        assert key in ("brand", "kind", "city")
+        where, args = self._where(chat_id, {**self.filters(chat_id), key: ""})
+        return {k: n for k, n in self.c.execute(
+            f"SELECT {key}, COUNT(*) FROM finds WHERE {where} GROUP BY {key} ORDER BY COUNT(*) DESC, {key}", args) if k}
+
+    def find_section(self, chat_id: int, ad_id: int) -> str | None:
+        row = self.c.execute("SELECT kind FROM finds WHERE chat_id=? AND ad_id=?", (chat_id, ad_id)).fetchone()
+        return tech.section(row[0]) if row else None
 
     def has_find(self, chat_id: int, ad_id: int) -> bool:
         return self.c.execute("SELECT 1 FROM finds WHERE chat_id=? AND ad_id=?", (chat_id, ad_id)).fetchone() is not None
 
     def has_finds(self, chat_id: int) -> bool:
-        return self.c.execute("SELECT 1 FROM finds WHERE chat_id=? AND hidden=0 LIMIT 1", (chat_id,)).fetchone() is not None
+        """Есть ли хоть что-то в открытом разделе."""
+        where, args = self._where(chat_id, {**FILTERS, "sort": "price", "section": self.section(chat_id)})
+        return self.c.execute(f"SELECT 1 FROM finds WHERE {where} LIMIT 1", args).fetchone() is not None
 
     def unseen(self, chat_id: int) -> int:
         """Сколько непросмотренных, выложенных за последние сутки."""

@@ -2,10 +2,12 @@
 import re
 from dataclasses import dataclass
 
-from . import catalog
+from . import catalog, tech
 from .kufar import Ad
 from .pricing import Comp, Haggle, Market, Resale, estimate_haggle, estimate_resale, find_market
 
+TECH_TOO_CHEAP = 0.4  # у железа цены ровнее, такой провал подозрителен
+TECH_DISCOUNT = 25    # железо редко отдают на 40% дешевле
 TOO_CHEAP = 0.25      # ниже четверти рынка: предупреждаем о подделке или разводе
 DEFAULT_DISCOUNT = 40
 
@@ -100,18 +102,23 @@ def parse_watch(text: str) -> tuple[str, int | None, int | None, int | None]:
     if min_price and max_price and min_price > max_price:
         raise ValueError("Цена «от» больше, чем «до»")
     if discount is None and max_price is None:
-        discount = DEFAULT_DISCOUNT
+        discount = TECH_DISCOUNT if tech.target(Query.parse(query).text) else DEFAULT_DISCOUNT
     return query, max_price, discount, min_price
 
 
 def is_shop(ad: Ad) -> bool:
+    if isinstance(tech.explain(ad), tuple):
+        text = f"{ad.subject} {ad.body}"
+        return ad.company or tech.is_shop(text) or catalog.is_shop_text(text)
     # Три и больше размеров в одном объявлении: это не личная вещь, а торговля
     many_sizes = len([s for s in ad.size.split(", ") if s.strip()]) >= 3
     return ad.company or many_sizes or catalog.is_shop_text(f"{ad.subject} {ad.body}")
 
 
 def explain(ad: Ad) -> tuple[str, str] | str:
-    """(бренд, тип) для брендовой одежды, иначе причина отказа."""
+    """(бренд, тип) для брендовой одежды, (модель, тип) для техники, иначе причина отказа."""
+    if found := tech.explain(ad):
+        return found
     if catalog.is_junk(ad.subject):
         return "не одежда или детское"
     if catalog.admits_fake(f"{ad.subject} {ad.body}"):
@@ -158,6 +165,13 @@ def matches(watch: Watch, ad: Ad, brand: str, kind: str) -> bool:
     """Все слова запроса должны быть в объявлении; бренд и общий тип сверяем по смыслу."""
     query = Query.parse(watch.query)
     q = query.text
+    if q and (want := tech.target(q)):
+        title, text = catalog.norm(ad.subject), catalog.norm(f"{ad.subject} {ad.body}")
+        return (tech.fits(want, brand, kind, f"{ad.subject} {ad.body}")
+                and all(_has_phrase(title, p) for p in query.phrases)
+                and not any(_has(text, _stem(w)) for w in query.minus))
+    if q and kind in tech.KINDS:
+        return False
     want_brand = catalog.brand_of(q)
     if want_brand and want_brand != brand:
         return False
@@ -202,5 +216,6 @@ def evaluate(watch: Watch, ad: Ad, comps: list[Comp], hide_fakes: bool = True) -
         return None
     if watch.discount is not None and (percent is None or percent < watch.discount):
         return None
-    return Deal(ad, brand, kind, market, percent, bool(market and ad.price < market.price * TOO_CHEAP),
+    low = TECH_TOO_CHEAP if kind in tech.KINDS else TOO_CHEAP
+    return Deal(ad, brand, kind, market, percent, bool(market and ad.price < market.price * low),
                 estimate_haggle(ad, market), estimate_resale(market) if market else None)

@@ -805,7 +805,7 @@ async def test_feed(tmp_path):
     await press("f:reset")
     await press("f:brands")
     assert "Stone Island (3)" in [b.text for b in kb(bot.edit_message_caption.call_args)]
-    await press(f"f:set:kind:{list(catalog.TYPES).index('шапка')}")
+    await press("f:set:price:1")
     await press("f:done")
     assert "ничего не выложили" in edited().args[0].caption
     await press("f:reset")
@@ -871,14 +871,16 @@ def test_v16_finds_table_gets_dates(tmp_path):
     import sqlite3
     p = str(tmp_path / "v16.db")
     db = DB(p)
-    a = ad(id=1, listed_at=ago(5))
+    a = ad(id=1, listed_at=ago(5), place="Минская обл., Борисов")
     db.save_ad(a)
     db.c.execute("UPDATE ads SET first_seen=NULL")
     db.c.execute("ALTER TABLE finds DROP COLUMN listed")
-    db.c.execute("INSERT INTO finds(chat_id,ad_id,price,text,url,ebay,images,added) VALUES(5,1,1,'','','','[]',1)")
+    db.c.execute("ALTER TABLE finds DROP COLUMN city")
+    db.c.execute("INSERT INTO finds(chat_id,ad_id,kind,price,text,url,ebay,images,added) VALUES(5,1,'худи',1,'','','','[]',1)")
     db.c.close()
     db = DB(p)
     assert db.find_ids(5, db.filters(5)) == [1]
+    assert db.find_counts(5, "city") == {"Борисов": 1}
 
 
 async def test_notify_each_new_item(tmp_path):
@@ -932,3 +934,131 @@ async def test_refresh_explains(tmp_path):
     assert "не ответил по запросам: 1" in await app.refresh(5)
     await app.feed.refresh(5)
     assert "🔄" in bot.send_message.call_args.args[1] and not app.refreshing
+
+
+def tad(subject, body="", price=50000, id=1, **k):
+    return Ad(id, subject, body, price, f"https://www.kufar.by/item/{id}", **k)
+
+
+@pytest.mark.parametrize("subject,body,want", [
+    ("Видеокарта RTX 3060 12GB Palit", "", ("RTX 3060 12GB", "видеокарта")),
+    ("Видеокарта ртх 3060ti", "", ("RTX 3060 TI", "видеокарта")),
+    ("RX 580 8гб Sapphire", "", ("RX 580 8GB", "видеокарта")),
+    ("Видеокарта", "GeForce GTX 1060 6gb, без артефактов", ("GTX 1060 6GB", "видеокарта")),
+    ("RTX 3080", "Артефактов нет, не ремонтировалась", ("RTX 3080", "видеокарта")),
+    ("Видеокарта RTX 3070", "не работает, на запчасти", "сломано или на запчасти"),
+    ("Райзен 5 3600", "", ("Ryzen 5 3600", "процессор")),
+    ("Процессор i5-12400F", "", ("i5-12400F", "процессор")),
+    ("Оперативная память DDR4 2x8GB", "", ("DDR4 16GB", "память")),
+    ("Оперативная память для ноутбука DDR4 8GB", "", ("DDR4 8GB SO-DIMM", "память")),
+    ("SSD M.2 1тб", "", ("SSD NVMe 1TB", "SSD")),
+    ("Жёсткий диск 1TB WD", "", ("HDD 1TB", "жёсткий диск")),
+    ("Материнская плата B450M DS3H", "", ("B450", "материнка")),
+    ("Блок питания 650W", "", ("650W", "блок питания")),
+    ("Ноутбук Lenovo Legion 5 RTX 3060 Ryzen 7", "", ("с RTX 3060", "ноутбук")),
+    ("Ноутбук HP", "i5-1135G7, 8gb", ("i5 11 пок.", "ноутбук")),
+    ("Ноутбук Asus", "", ("без характеристик", "ноутбук")),
+    ("MacBook Air M1 256gb", "", ("MacBook Air M1", "ноутбук")),
+    ("Аккумулятор ноутбук Asus", "", "не то: запчасть, услуга или скупка"),
+    ("Материнская плата B450 + Ryzen 5 3600", "", "комплект из нескольких деталей"),
+    ("Игровой компьютер RTX 3060", "", "готовый компьютер"),
+    ("Видеокарта RX 6600 XT для ПК", "", ("RX 6600 XT", "видеокарта")),
+    ("Кроссовки Salomon XT-6 GTX 440", "", None),
+    ("Рюкзак Nike для ноутбука", "", None),
+    ("Худи Stone Island", "", None),
+])
+def test_tech_explain(subject, body, want):
+    from bot import tech
+    assert tech.explain(tad(subject, body)) == want
+
+
+def test_tech_matching_and_price():
+    from bot import tech
+    from bot.db import city_of
+    from bot.deals import classify, matches
+    def ok(query, subject):
+        a = tad(subject)
+        return matches(Watch(1, 1, query, None, None), a, *classify(a))
+    assert ok("rtx 3060", "Видеокарта RTX 3060 12GB") and not ok("rtx 3060", "Видеокарта RTX 3060 Ti")
+    assert ok("rtx 3060 asus", "Asus RTX 3060 12GB") and not ok("rtx 3060 asus", "MSI RTX 3060 12GB")
+    assert ok("процессор intel", "Процессор i5-12400F") and not ok("процессор intel", "Процессор Ryzen 5 5600")
+    assert ok("видеокарта", "RX 580 8GB") and not ok("видеокарта", "Ноутбук Acer RTX 3050")
+    assert ok("ssd 1тб", "SSD nvme 1TB Samsung") and not ok("ноутбук rtx 3050", "Видеокарта RTX 3050")
+    assert not ok("nike худи", "Видеокарта RTX 3060") and not ok("видеокарта -майнинг", "RTX 3060 майнинг")
+    assert parse_watch("видеокарта")[2] == 25 and parse_watch("nike")[2] == 40
+    assert all(tech.target(q) for q in tech.QUERIES)
+    comps_ = [Comp(100 + i, "RTX 3060 12GB", "Б/у", 60000) for i in range(6)]
+    a = tad("Видеокарта RTX 3060 12GB", "ы" * 900, 40000, place="Минск, Московский", condition="Б/у")
+    d = evaluate(Watch(1, 1, "видеокарта", None, 25), a, comps_)
+    text = views.deal_text(d)
+    assert d.percent == 33 and "видеокарта RTX 3060 12GB" in text and "FurMark" in text and "оригинал" not in text
+    assert len(text) < 1000 and "RTX+3060" in views.ebay_url(d)
+    assert evaluate(Watch(1, 1, "видеокарта", None, 25), tad("Видеокарта RTX 3060 12GB", "безнал, рассрочка", 40000), comps_) is None
+    bare = evaluate(Watch(1, 1, "ноутбук", 90000, None), tad("Ноутбук Asus"), comps_)
+    assert bare.market is None and "какое внутри железо" in views.deal_text(bare)
+    assert [city_of(p) for p in ("Минск, Московский", "Минская обл., Борисов", "Минск", "Гомельская", "")] == \
+        ["Минск", "Борисов", "Минск", "Гомельская", ""]
+
+
+async def test_tech_section_and_city(tmp_path):
+    from datetime import datetime
+
+    from aiogram import Dispatcher
+    from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+    from bot import tech
+    from bot.feed import code
+    gpus = [tad("Видеокарта RTX 3060 12GB", id=i, price=60000) for i in range(100, 110)] + [
+        tad("Видеокарта RTX 3060 12GB", id=1, price=40000, listed_at=ago(1), place="Минск, Московский"),
+        tad("RTX 3060 12GB MSI", id=2, price=41000, listed_at=ago(2), place="Брестская обл., Брест")]
+    app, bot, client = make_app(tmp_path, gpus, push=False)
+    dp = Dispatcher()
+    dp.include_router(app.router)
+    user = User(id=5, is_bot=False, first_name="x")
+
+    def msg(text):
+        return Message(message_id=7, date=datetime.now(), chat=Chat(id=5, type="private"), from_user=user,
+                       text=text).as_(bot)
+
+    async def say(text):
+        await dp.feed_update(bot, Update(update_id=1, message=msg(text)))
+
+    async def press(data):
+        await dp.feed_update(bot, Update(update_id=1, callback_query=CallbackQuery(
+            id="1", from_user=user, chat_instance="1", data=data, message=msg("x"))))
+
+    def ids():
+        return app.db.find_ids(5, app.db.filters(5))
+
+    await say("💻 Комп")
+    assert "/pc" in bot.send_message.call_args.args[1]
+    app.db.add_watch(5, "stone island", 5000, None)
+    await say("/pc")
+    assert len(app.db.watches(5)) == 1 + len(tech.QUERIES) and ids() == [1, 2]
+    note = next(c.args[1] for c in bot.send_message.call_args_list if "🔔" in c.args[1])
+    assert "Нового железа: 2" in note
+    await say("💻 Комп")
+    card = bot.send_photo.call_args.kwargs
+    assert "RTX 3060" in card["caption"]
+    assert not any((b.callback_data or "").startswith("legit") for r in card["reply_markup"].inline_keyboard for b in r)
+    # город: общий фильтр, действует и на уведомления
+    await press("f:cities")
+    names = [b.text for r in bot.edit_message_caption.call_args.kwargs["reply_markup"].inline_keyboard for b in r]
+    assert "Минск (1)" in names and "Брест (1)" in names
+    await press(f"f:set:city:{code('Минск')}")
+    assert ids() == [1] and "Город: Минск" in bot.edit_message_caption.call_args.kwargs["caption"]
+    bot.send_message.reset_mock()
+    client.search.return_value = [tad("RTX 3060 12GB", id=3, price=40000, listed_at=ago(1), place="Брестская обл., Брест")]
+    await app.poll_once()
+    assert bot.send_message.await_count == 0 and app.db.has_find(5, 3)
+    # в одежде железа нет, а город тот же
+    await say("👕 Шмотки")
+    assert ids() == [] and app.db.filters(5)["city"] == "Минск"
+    await press("f:go:1")                       # старая карточка железа возвращает свой раздел
+    assert app.db.section(5) == "tech"
+    await press("f:reset")
+    assert len(ids()) == 3
+    text = await app.refresh(5)
+    assert "💻 Проверил запросов: 15" in text
+    await say("/pc off")
+    assert len(app.db.watches(5)) == 1

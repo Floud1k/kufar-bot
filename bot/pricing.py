@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from statistics import median
 
-from . import catalog
+from . import catalog, tech
 from .kufar import Ad
 
 MIN_SAMPLE = 8          # меньше похожих вещей: цене не верим
@@ -92,6 +92,13 @@ def _market(comps: list[Comp], need: int, label: str) -> Market | None:
 def find_market(ad: Ad, brand: str, kind: str, comps: list[Comp]) -> Market | None:
     """От самого похожего к общему: модель и состояние, модель, тип и состояние, тип."""
     comps = [c for c in comps if c.id != ad.id and c.price > 0]
+    if kind in tech.KINDS:  # brand здесь уже точная модель
+        if brand == tech.NO_SPEC:
+            return None
+        need = MIN_SAMPLE if kind == tech.LAPTOP else MIN_MODEL_SAMPLE  # ноутбуки между собой различаются сильнее
+        same = [c for c in comps if c.condition == ad.condition] if ad.condition else []
+        name = f"{kind} {brand}"
+        return _market(same, need, f"{name}, {ad.condition.lower()}") or _market(comps, need, name)
     words = model_words(ad.subject, brand)
     model = [c for c in comps if _similar(words, model_words(c.subject, brand))]
     cond = ad.condition.lower()

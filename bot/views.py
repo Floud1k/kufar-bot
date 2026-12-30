@@ -1,6 +1,7 @@
 from html import escape
 from urllib.parse import urlencode
 
+from . import tech
 from .catalog import VAGUE, drop_tags, is_tag_spam
 from .deals import Deal, Watch
 from .legit import Verdict
@@ -8,8 +9,8 @@ from .pricing import model_words
 
 HELP = """<b>Ищу брендовую одежду на Куфаре дешевле рынка и проверяю на оригинал</b>
 
-<b>🛍 Лента: кнопка внизу или /feed</b>
-Листай ◀️ ▶️, ставь фильтры по цене, выгоде, навару, бренду и вещи. Все находки складываются туда.
+<b>Лента: кнопки 👕 Шмотки и 💻 Комп внизу</b>
+Листай ◀️ ▶️, ставь фильтры по цене, выгоде, навару, городу, бренду и вещи. Все находки складываются туда.
 🔄 Обновить: проверить Куфар прямо сейчас и узнать, что отсеялось и почему.
 🔔 О каждой новой вещи, выложенной за последние сутки, пришлю уведомление.
 /push on: слать каждую отдельным сообщением, как раньше
@@ -18,6 +19,10 @@ HELP = """<b>Ищу брендовую одежду на Куфаре дешев
 /add stone island худи до 200: всё дешевле 200 BYN
 /add nike кроссовки -40%: на 40% дешевле обычной цены
 /add carhartt: любые вещи бренда, на 40% ниже рынка
+
+<b>💻 Комплектующие и ноутбуки</b>
+/pc: следить за всем железом, скидка от 25%. Другая: /pc 35. Выключить: /pc off
+/add rtx 3060 до 500 или /add ноутбук rtx 3050 -20%: что-то одно
 
 <b>Чтобы приходила точно та вещь</b>
 "ghost piece" в кавычках: эти слова подряд должны быть в названии
@@ -49,6 +54,10 @@ _EN = {"кроссовки": "sneakers", "обувь": "shoes", "ботинки"
 
 def ebay_url(d: Deal) -> str:
     """Поиск по проданным вещам: там видны цены реальных сделок."""
+    if d.kind in tech.KINDS:
+        model = "" if d.brand == tech.NO_SPEC else d.brand.replace(" пок.", "th gen")
+        words = " ".join(w for w in f"{model} {tech.EN[d.kind]}".split() if w.isascii()) or "laptop"
+        return "https://www.ebay.com/sch/i.html?" + urlencode({"_nkw": words, "LH_Sold": 1, "LH_Complete": 1})
     model = sorted(w for w in model_words(drop_tags(d.ad.subject), d.brand) if w.isascii())[:3]
     words = " ".join([d.brand, *model, _EN.get(d.kind, "")]).strip()
     return "https://www.ebay.com/sch/i.html?" + urlencode({"_nkw": words, "LH_Sold": 1, "LH_Complete": 1})
@@ -56,7 +65,7 @@ def ebay_url(d: Deal) -> str:
 
 COMMANDS = [
     ("feed", "🛍 Лента находок"), ("refresh", "🔄 Проверить Куфар сейчас"), ("list", "📋 Мои запросы"), ("add", "Добавить запрос"),
-    ("all", "Все бренды сразу, например /all 40"), ("new", "Только новые объявления"),
+    ("pc", "💻 Комплектующие и ноутбуки"), ("all", "Все бренды сразу, например /all 40"), ("new", "Только новые объявления"),
     ("luck", "🍀 Продавцы не в теме: on или off"), ("auto", "🔥 Выгодное вне запросов"),
     ("pal", "Показывать слишком дешёвое: on или off"), ("push", "Отдельные сообщения: on или off"),
     ("brands", "Какие бренды знаю"), ("clear", "Удалить все запросы"), ("help", "Помощь"),
@@ -95,6 +104,9 @@ def luck_header(why: list[str]) -> str:
 
 def deal_text(d: Deal, header: str = "") -> str:
     ad = d.ad
+    is_tech = d.kind in tech.KINDS
+    if_ok = "если всё исправно" if is_tech else "если вещь оригинал"
+    if_slow = "если не спешить и всё исправно" if is_tech else "если не спешить и вещь оригинал"
     lines = [header] if header else []
     lines += [f"<b>{escape(ad.subject[:150])}</b>", f"💰 <b>{money(ad.price)}</b>"]
     if d.market:
@@ -114,20 +126,25 @@ def deal_text(d: Deal, header: str = "") -> str:
         if high <= 0:
             lines.append("📉 На перепродаже не заработать")
         elif low <= 0:
-            lines.append(f"📈 Навар до {money(high)}, если не спешить и вещь оригинал")
+            lines.append(f"📈 Навар до {money(high)}, {if_slow}")
         else:
-            lines.append(f"📈 Навар {money(low)[:-4]}–{money(high)}, если вещь оригинал" if low != high
-                         else f"📈 Навар ~{money(high)}, если вещь оригинал")
+            lines.append(f"📈 Навар {money(low)[:-4]}–{money(high)}, {if_ok}" if low != high
+                         else f"📈 Навар ~{money(high)}, {if_ok}")
+    elif d.brand == tech.NO_SPEC:
+        lines.append("❔ Продавец не написал, какое внутри железо. Цену сравнить не с чем, спроси")
     elif d.kind in VAGUE:
         lines.append("❔ Продавец не написал, что это за вещь. Смотри фото, цену сравнить не с чем")
     else:
         lines.append("📊 Похожих вещей мало, цену продажи пока не посчитать")
-    info = [escape(x) for x in (ad.size and f"размер {ad.size}", ad.condition, ad.place) if x]
+    info = [escape(x) for x in (ad.size and not is_tech and f"размер {ad.size}", ad.condition, ad.place) if x]
     if info:
         lines.append("📍 " + " · ".join(info))
     if d.too_cheap:
-        lines.append("⚠️ Слишком дёшево для бренда. Проверь на подделку и не плати вперёд")
-    if is_tag_spam(ad.subject):
+        lines.append("⚠️ Подозрительно дёшево: часто сломано или развод. Смотри вживую и не плати вперёд" if is_tech else
+                     "⚠️ Слишком дёшево для бренда. Проверь на подделку и не плати вперёд")
+    if is_tech:
+        lines.append(f"🔧 {tech.CHECK[d.kind][0].upper()}{tech.CHECK[d.kind][1:]}")
+    elif is_tag_spam(ad.subject):
         lines.append("⚠️ В названии куча брендов. Какой на самом деле, смотри по фото и бирке")
     if ad.body:
         body = " ".join(ad.body.split())

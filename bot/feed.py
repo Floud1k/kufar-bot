@@ -14,23 +14,25 @@ from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            InputMediaPhoto, KeyboardButton, Message, ReplyKeyboardMarkup)
 
-from . import catalog, views
-from .db import NEW_AGE
+from . import tech, views
+from .db import NEW_AGE, city_of
 from .deals import Deal
 
 log = logging.getLogger("feed")
 NOTICE_ITEMS = 10  # сколько вещей перечислять в одном уведомлении
-BTN_FEED, BTN_REFRESH, BTN_LIST = "🛍 Лента", "🔄 Обновить", "📋 Мои запросы"
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_FEED), KeyboardButton(text=BTN_REFRESH)],
-                                     [KeyboardButton(text=BTN_LIST)]],
+BTN_WEAR, BTN_TECH = "👕 Шмотки", "💻 Комп"
+BTN_REFRESH, BTN_LIST = "🔄 Обновить", "📋 Мои запросы"
+BTN_FEED = "🛍 Лента"  # кнопка из старых версий, у кого-то клавиатура ещё с ней
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=BTN_WEAR), KeyboardButton(text=BTN_TECH)],
+                                     [KeyboardButton(text=BTN_REFRESH), KeyboardButton(text=BTN_LIST)]],
                            resize_keyboard=True, is_persistent=True)
 
 PRICES = [3000, 5000, 10000, 20000, 50000, 0]
 PERCENTS = [0, 30, 40, 50, 70]
 PROFITS = [0, 2000, 5000, 10000, 20000]
 SORTS = {"new": "🕒 Новые, до суток", "percent": "🔥 Выгода", "profit": "📈 Навар", "price": "💰 Дешёвые"}
-BRANDS = list(catalog.BRANDS)
-KINDS = [*catalog.TYPES, *sorted(catalog.VAGUE)]
+OPTIONS = 90  # больше ста кнопок Telegram не принимает
+WORD = {"wear": ("шмотка", "шмоток"), "tech": ("железка", "железа")}
 
 
 def _blank_png(w: int = 640, h: int = 480) -> bytes:
@@ -58,6 +60,11 @@ def age_text(listed: int) -> str:
     return f"🕒 Выложено {ago} назад\n"
 
 
+def code(name: str) -> str:
+    """Короткий код вместо названия: в кнопку Telegram влезает 64 байта."""
+    return format(zlib.crc32(name.encode()), "x")
+
+
 def btn(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=f"f:{data}")
 
@@ -75,15 +82,21 @@ class Feed:
         profit = deal.resale.normal - deal.haggle.expected if deal.resale else None
         self.db.add_find(chat_id, deal.ad.id, brand=deal.brand, kind=deal.kind, price=deal.ad.price,
                          percent=deal.percent, profit=profit, text=views.deal_text(deal, header),
-                         url=deal.ad.url, ebay=views.ebay_url(deal), images=deal.ad.images, listed=self.db.listed_at(deal.ad))
+                         url=deal.ad.url, ebay=views.ebay_url(deal), images=deal.ad.images, 
+                         listed=self.db.listed_at(deal.ad), city=city_of(deal.ad.place))
         self.pending.setdefault(chat_id, {})[deal.ad.id] = deal
 
     async def notify(self, chat_id: int) -> None:
         """Уведомление о каждой новой вещи: одна отдельно, несколько сразу одним списком."""
-        deals = [d for d in self.pending.pop(chat_id, {}).values()
-                 if self.db.listed_at(d.ad) >= time.time() - NEW_AGE]
-        if not deals:
-            return
+        city = self.db.pref(chat_id, "city")
+        fresh = [d for d in self.pending.pop(chat_id, {}).values()
+                 if self.db.listed_at(d.ad) >= time.time() - NEW_AGE and (not city or city_of(d.ad.place) == city)]
+        for section in WORD:
+            if deals := [d for d in fresh if tech.section(d.kind) == section]:
+                await self._notify(chat_id, deals, section)
+
+    async def _notify(self, chat_id: int, deals: list[Deal], section: str) -> None:
+        one, many = WORD[section]
         deals.sort(key=lambda d: -(d.percent or 0))
 
         def line(d: Deal) -> str:
@@ -92,12 +105,12 @@ class Feed:
                     f'<a href="{escape(d.ad.url)}">{escape(d.ad.subject[:100])}</a>')
 
         if len(deals) == 1:
-            text, open_data = f"🔔 Новая шмотка\n{line(deals[0])}", f"item:{deals[0].ad.id}"
+            text, open_data = f"🔔 Новая {one}\n{line(deals[0])}", f"item:{deals[0].ad.id}"
         else:
-            text = f"🔔 Новых шмоток: {len(deals)}\n\n" + "\n\n".join(map(line, deals[:NOTICE_ITEMS]))
+            text = f"🔔 {'Новых' if section == 'wear' else 'Нового'} {many}: {len(deals)}\n\n" + "\n\n".join(map(line, deals[:NOTICE_ITEMS]))
             if len(deals) > NOTICE_ITEMS:
                 text += f"\n\nИ ещё {len(deals) - NOTICE_ITEMS} в ленте"
-            open_data = "open"
+            open_data = f"open:{section}"
         kb = InlineKeyboardMarkup(inline_keyboard=[[btn("🛍 Смотреть", open_data)]])
         for _ in range(3):
             try:
@@ -134,7 +147,7 @@ class Feed:
         if len(images) > 1:
             extra.insert(0, btn(f"🖼 Фото {image + 1}/{len(images)}", f"img:{ad_id}:{image + 1}"))
         last = [btn("🔄 Обновить", "refresh")]
-        if self.app.legit:
+        if self.app.legit and self.db.section(chat_id) == "wear":
             last.append(InlineKeyboardButton(text="🔍 Легит", callback_data=f"legit:{ad_id}"))
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [btn("◀️", f"go:{ids[pos - 1]}"), btn(f"{pos + 1} из {len(ids)}", "nop"),
@@ -151,9 +164,13 @@ class Feed:
             return BufferedInputFile(BLANK, "blank.png")
 
     async def open(self, chat_id: int, ad_id: int | None = None) -> None:
+        if ad_id is not None and (section := self.db.find_section(chat_id, ad_id)):
+            self.db.set_section(chat_id, section)
         if not self.db.has_finds(chat_id):
             await self.app.bot.send_message(
-                chat_id, "Лента пока пустая. Добавь запрос, например /add nike до 50, или все бренды: /all 40",
+                chat_id, "В разделе 💻 пока пусто. Включи поиск железа и ноутбуков: /pc\n"
+                         "Или что-то одно: /add rtx 3060 до 500" if self.db.section(chat_id) == "tech" else
+                         "Лента пока пустая. Добавь запрос, например /add nike до 50, или все бренды: /all 40",
                 reply_markup=MENU)
             return
         url, caption, kb = self._card(chat_id, ad_id, force=ad_id is not None)
@@ -179,7 +196,8 @@ class Feed:
             await edit(await self._photo(url) if url else BufferedInputFile(BLANK, "blank.png"))
 
     def refresh_wait(self, chat_id: int) -> str:
-        n = len({w.search for w in self.db.watches(chat_id)})
+        section = self.db.section(chat_id)
+        n = len({w.search for w in self.db.watches(chat_id) if tech.watch_section(w.search) == section})
         return "меньше минуты" if n <= 6 else "несколько минут"
 
     async def refresh(self, chat_id: int, quiet: bool = False) -> None:
@@ -216,24 +234,28 @@ class Feed:
         def row(key, options, label):
             return [btn(("✅" if f[key] == o else "") + label(o), f"set:{key}:{o}") for o in options]
 
+        is_tech = f["section"] == "tech"
         rub = lambda k: str(k // 100)  # noqa: E731
-        text = (f"⚙️ <b>Фильтры</b>, подходит: {n}\n\n"
+        text = (f"⚙️ <b>Фильтры {'💻' if is_tech else '👕'}</b>, подходит: {n}\n\n"
                 "1 ряд: цена до, BYN\n2 ряд: выгода от, %\n3 ряд: навар от, BYN\n"
                 "«Новые» показывает только выложенное за сутки, остальные кнопки всё подряд\n\n"
-                f"Бренд: {escape(f['brand'] or 'все')}\nВещь: {f['kind'] or 'все'}")
+                f"Город: {escape(f['city'] or 'все')}\n"
+                f"{'Модель' if is_tech else 'Бренд'}: {escape(f['brand'] or 'все')}\nВещь: {f['kind'] or 'все'}")
         await self._edit_menu(m, text, [
             row("price", PRICES, lambda o: rub(o) if o else "любая"),
             row("percent", PERCENTS, lambda o: f"{o}%" if o else "любая"),
             row("profit", PROFITS, lambda o: "+" + rub(o) if o else "любой"),
             row("sort", list(SORTS)[:2], SORTS.get), row("sort", list(SORTS)[2:], SORTS.get),
-            [btn("👕 Бренд", "brands"), btn("🧥 Вещь", "kinds"),
-             btn(("✅" if f["liked"] else "") + "❤️ Избранное", f"set:liked:{0 if f['liked'] else 1}")],
+            [btn("🎯 Модель" if is_tech else "👕 Бренд", "brands"), btn("🔧 Деталь" if is_tech else "🧥 Вещь", "kinds")],
+            [btn("📍 Город", "cities"), btn(("✅" if f["liked"] else "") + "❤️ Избранное", f"set:liked:{0 if f['liked'] else 1}")],
             [btn("♻️ Сбросить", "reset"), btn(f"👀 Показать ({n})", "done")]])
 
-    async def pick(self, m: Message, key: str, names: list[str], title: str) -> None:
+    async def pick(self, m: Message, key: str, title: str) -> None:
         counts = self.db.find_counts(m.chat.id, key)
-        items = [btn(f"{name} ({counts[name]})", f"set:{key}:{i}") for i, name in enumerate(names) if name in counts]
-        rows = [[btn("Все", f"set:{key}:-1"), btn("↩️ Назад", "menu")]]
+        now = self.db.filters(m.chat.id)[key]
+        items = [btn(f"{'✅' if name == now else ''}{name} ({n})", f"set:{key}:{code(name)}")
+                 for name, n in list(counts.items())[:OPTIONS]]
+        rows = [[btn("Все", f"set:{key}:all"), btn("↩️ Назад", "menu")]]
         rows += [items[i:i + 3] for i in range(0, len(items), 3)]
         await self._edit_menu(m, title, rows)
 
@@ -241,9 +263,8 @@ class Feed:
         f = self.db.filters(chat_id)
         if key == "sort":
             f[key] = raw if raw in SORTS else "new"
-        elif key in ("brand", "kind"):
-            names = BRANDS if key == "brand" else KINDS
-            f[key] = names[int(raw)] if 0 <= int(raw) < len(names) else ""
+        elif key in ("brand", "kind", "city"):
+            f[key] = next((name for name in self.db.find_counts(chat_id, key) if code(name) == raw), "")
         elif key in f:
             f[key] = int(raw)
         self.db.set_filters(chat_id, f)
@@ -255,7 +276,13 @@ class Feed:
 
         @r.message(Command("feed"))
         @r.message(F.text == BTN_FEED)
+        @r.message(F.text == BTN_WEAR)
+        @r.message(F.text == BTN_TECH)
         async def feed(m: Message):
+            if m.text == BTN_TECH:
+                self.db.set_section(m.chat.id, "tech")
+            elif m.text in (BTN_WEAR, BTN_FEED):
+                self.db.set_section(m.chat.id, "wear")
             await self.open(m.chat.id)
 
         @r.message(Command("refresh"))
@@ -270,7 +297,9 @@ class Feed:
             note = None
             if action in ("open", "item"):
                 await c.answer()
-                await self.open(chat, int(args[0]) if args else None)
+                if action == "open" and args:
+                    self.db.set_section(chat, args[0])
+                await self.open(chat, int(args[0]) if action == "item" else None)
                 return
             if action == "refresh":
                 if chat in self.app.refreshing:
@@ -279,6 +308,8 @@ class Feed:
                 await c.answer(f"🔄 Проверяю Куфар: {self.refresh_wait(chat)}. Можешь листать дальше")
                 await self.refresh(chat, quiet=True)
                 return
+            if action in ("go", "img", "like", "hide") and (section := self.db.find_section(chat, int(args[0]))):
+                self.db.set_section(chat, section)  # карточка могла остаться от другого раздела
             if action == "go":
                 await self.show(m, int(args[0]))
             elif action == "img":
@@ -295,9 +326,11 @@ class Feed:
             elif action == "menu":
                 await self.menu(m)
             elif action == "brands":
-                await self.pick(m, "brand", BRANDS, "👕 Выбери бренд")
+                await self.pick(m, "brand", "Выбери модель" if self.db.section(chat) == "tech" else "👕 Выбери бренд")
             elif action == "kinds":
-                await self.pick(m, "kind", KINDS, "🧥 Выбери вещь")
+                await self.pick(m, "kind", "Выбери вещь")
+            elif action == "cities":
+                await self.pick(m, "city", "📍 Выбери город. Уведомления тоже будут только оттуда")
             elif action == "set":
                 self._set(chat, args[0], args[1])
                 await self.menu(m)

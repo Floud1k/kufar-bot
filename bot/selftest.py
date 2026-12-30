@@ -31,7 +31,7 @@ async def main(query: str) -> None:
                 skipped[found].append(ad)
             else:
                 groups[found].append(ad.price / 100)
-            categories[ad.category]["одежда" if not isinstance(found, str) else found] += 1
+            categories[ad.category]["подходит" if not isinstance(found, str) else found] += 1
         n = sum(map(len, skipped.values()))
         print(f"«{query}»: объявлений {len(ads)}, подходит {len(ads) - n}")
         for (brand, kind), prices in sorted(groups.items(), key=lambda g: -len(g[1])):
@@ -43,7 +43,7 @@ async def main(query: str) -> None:
                 print(f"    - {ad.subject[:60]} [{ad.category}]")
         print("\nКатегории Куфара:")
         for cat, c in sorted(categories.items(), key=lambda g: -sum(g[1].values())):
-            print(f"  {cat}: одежда {c['одежда']} из {sum(c.values())}")
+            print(f"  {cat}: подходит {c['подходит']} из {sum(c.values())}")
         print("\nПоля объявлений:")
         for ad in [a for a in ads if a.hint][:4]:
             print(f"  [{ad.category}] {ad.subject[:30]}: {ad.hint[:150]}")
